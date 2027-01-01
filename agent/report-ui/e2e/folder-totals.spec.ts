@@ -20,6 +20,7 @@ const reports = [
 ];
 
 const formatCount = (count: number) => {
+  if (count >= 1000000000) return (count / 1000000000).toFixed(2) + 'B';
   if (count >= 1000000) return (count / 1000000).toFixed(2) + 'M';
   if (count >= 10000) return (count / 1000).toFixed(1) + 'k';
   return count.toString();

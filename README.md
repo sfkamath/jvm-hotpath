@@ -10,7 +10,7 @@
 [![Version](https://img.shields.io/github/v/tag/sfkamath/jvm-hotpath)](https://github.com/sfkamath/jvm-hotpath/tags)
 [![License](https://img.shields.io/github/license/sfkamath/jvm-hotpath)](LICENSE)
 
-A Java agent that instruments classes at runtime to record and visualize line-level execution counts. It generates a modern, interactive HTML report with a file tree, global heatmap, and support for both dark and light modes.
+A Java agent that instruments classes at runtime to record and visualize line-level execution counts. It generates an interactive HTML report with a source tree, a global heatmap, coverage for every file and folder, and dark and light modes.
 
 
 ## Features
@@ -18,20 +18,22 @@ A Java agent that instruments classes at runtime to record and visualize line-le
 - **Bytecode Instrumentation**: Automatically injects counting logic into target methods using ASM.
 - **Frequency Analysis**: Tracks exactly how many times each line executes, rather than just "if" it was hit.
 - **Modern UI**: Interactive report built with Vue.js 3 and PrismJS.
-- **Live Updates**: Uses JSONP + polling for "serverless" real-time updates, so you can watch counts increase while the app runs (even from `file://`).
+- **Coverage of the Running App**: Shows the share of lines that ran, including classes that never loaded, so unused code stands out next to hot code.
+- **Live Updates**: Watch counts increase while the app runs. An open report polls for changes, even from `file://`; set `port` to stream them instead.
 - **Global Heatmap**: Consistent coloring across all source files based on the project-wide maximum execution count.
 - **Activity Highlighting**: Visual "flash" indicators in the file tree when counts for a specific file increase.
+- **Several JVMs, One Report**: Parallel or successive runs can add up in the same report.
 - **Standalone Mode**: Regenerate the HTML report from saved JSON data without re-running the application.
 
 ## Motivation
 
-JVM Hotpath is **not a coverage tool**. Coverage tools (e.g., JaCoCo, OpenClover, JCov) are designed around coverage (did it execute), not frequency (how many times did it execute). That's critical for quality metrics, but limited for understanding **runtime behavior** and **hot-path analysis**.
+JVM Hotpath is **not a replacement for a test coverage tool**. Coverage tools (e.g., JaCoCo, OpenClover, JCov) ask whether your tests executed a line, and can fail a build on the answer. That's critical for quality metrics, but limited for understanding **runtime behavior** and **hot-path analysis**. The report does show coverage, but as context for the counts: which parts of the code a real workload reaches at all.
 
 JVM Hotpath focuses on frequency: "*How many times does this line execute in a real-world workload?*"
 
 See [docs/Motivation.md](docs/Motivation.md) for a more detailed deep-dive into the goals and architectural choices of this project.
 
-IDEs do not expose an easy way to visualize per-line execution as the app runs. JVM Hotpath bridges that gap by instrumenting production-like workloads, streaming live frequency data to a local HTML UI, and surfacing hotspots without needing a server or sacrificing compatibility.
+IDEs do not expose an easy way to visualize per-line execution as the app runs. JVM Hotpath bridges that gap by instrumenting production-like workloads, streaming live frequency data to a local HTML UI, and surfacing hotspots without needing a separate server or sacrificing compatibility.
 
 ## Why Traditional Profilers Miss This
 
@@ -94,10 +96,10 @@ When you see "Line 42: executed 19 million times" in a 15-second run, you don't 
 
 ## Requirements
 
-- **Java:** 11 or higher (tested in CI on 11, 17, 21, 23, and 24)
+- **Java:** 11 or higher (tested in CI on 11, 17, 21, 25, and 27)
 - **Build Tool:** Maven 3.6+ or Gradle 7.0+
 
-The agent is compiled to Java 11 bytecode for maximum compatibility. Java 25 is currently blocked by upstream bytecode-tooling support (see Development section).
+The agent is compiled to Java 11 bytecode for maximum compatibility. Java 27 is supported with ASM 9.11+.
 
 ## Quick Start
 
@@ -110,7 +112,7 @@ Kotlin DSL (`build.gradle.kts`):
 ```kotlin
 plugins {
     java
-    id("io.github.sfkamath.jvm-hotpath") version "0.2.10"
+    id("io.github.sfkamath.jvm-hotpath") version "0.3.0"
 }
 
 jvmHotpath {
@@ -124,7 +126,7 @@ Groovy DSL (`build.gradle`):
 ```groovy
 plugins {
     id 'java'
-    id 'io.github.sfkamath.jvm-hotpath' version '0.2.10'
+    id 'io.github.sfkamath.jvm-hotpath' version '0.3.0'
 }
 
 jvmHotpath {
@@ -139,7 +141,7 @@ Then run your application:
 ./gradlew run
 ```
 
-Report output: `target/site/jvm-hotpath/execution-report.html`
+Report output: `build/site/jvm-hotpath/execution-report.html`
 
 ### Maven Plugin (Recommended for Maven Users)
 
@@ -153,7 +155,7 @@ Add this `instrument` profile to your `pom.xml`:
             <plugin>
                 <groupId>io.github.sfkamath</groupId>
                 <artifactId>jvm-hotpath-maven-plugin</artifactId>
-                <version>0.2.10</version>
+                <version>0.3.0</version>
                 <executions>
                     <execution>
                         <goals>
@@ -204,7 +206,7 @@ Apply the plugin as shown in Quick Start. The plugin automatically:
 - Collects source paths from the `main` source set across all subprojects
 - Seeds `packages` with your project's `groupId`
 
-By default, test tasks are not instrumented. To include tests, set `instrumentTests` to `true`.
+By default the agent is attached to application runs only. To also measure your main code while the tests run, set `instrumentDuringTests` to `true`.
 
 Common Gradle plugin usage:
 
@@ -213,14 +215,13 @@ Kotlin DSL:
 ```kotlin
 jvmHotpath {
     packages.set("com.example,com.other.module")
-    exclude.set("com.example.generated.*")
+    exclude.set("com.example.generated")
     flushInterval.set(5)
     output.set(layout.buildDirectory.file("site/jvm-hotpath/execution-report.html").get().asFile.path)
     sourcepath.set("module-a/src/main/java:module-a/target/generated-sources")
     verbose.set(true)
-    keepAlive.set(false)
     append.set(true)
-    instrumentTests.set(true)
+    instrumentDuringTests.set(true)
     skip.set(false)
 }
 ```
@@ -230,14 +231,13 @@ Groovy DSL:
 ```groovy
 jvmHotpath {
     packages.set('com.example,com.other.module')
-    exclude.set('com.example.generated.*')
+    exclude.set('com.example.generated')
     flushInterval.set(5)
     output.set("${layout.buildDirectory.get()}/site/jvm-hotpath/execution-report.html")
     sourcepath.set('module-a/src/main/java:module-a/target/generated-sources')
     verbose.set(true)
-    keepAlive.set(false)
     append.set(true)
-    instrumentTests.set(true)
+    instrumentDuringTests.set(true)
     skip.set(false)
 }
 ```
@@ -282,11 +282,11 @@ JMH bundles its own (older) copy of ASM. When the jvm-hotpath agent attempts to 
 
 ```groovy
 dependencies {
-    jmh 'org.ow2.asm:asm:9.9.1'
-    jmh 'org.ow2.asm:asm-tree:9.9.1'
-    jmh 'org.ow2.asm:asm-analysis:9.9.1'
-    jmh 'org.ow2.asm:asm-commons:9.9.1'
-    jmh 'org.ow2.asm:asm-util:9.9.1'
+    jmh 'org.ow2.asm:asm:9.11.1'
+    jmh 'org.ow2.asm:asm-tree:9.11.1'
+    jmh 'org.ow2.asm:asm-analysis:9.11.1'
+    jmh 'org.ow2.asm:asm-commons:9.11.1'
+    jmh 'org.ow2.asm:asm-util:9.11.1'
 }
 ```
 
@@ -316,7 +316,7 @@ Common Maven plugin extensions:
 By default, tests are not instrumented. To include tests (Surefire/Failsafe), set:
 
 ```bash
-mvn -Djvm-hotpath.instrumentTests=true ...
+mvn -Djvm-hotpath.instrumentDuringTests=true ...
 ```
 
 When tests are not instrumented, the plugin sets the agent string into `jvmHotpathAgentArg` instead of `argLine`.
@@ -381,11 +381,17 @@ By default, every run overwrites the previous report. Use `append` to accumulate
 </configuration>
 ```
 
-**Drift Detection (Filesystem-as-Truth):**
-To ensure data integrity, the agent calculates a CRC32 checksum for every source file. During an `append` run:
-1. It compares the current source checksum with the one stored in the existing report.
-2. **If they match:** The previous counts are rehydrated and added to the current session.
-3. **If they differ:** The source has changed (line numbers may have shifted). The agent logs a `WARNING` and ignores previous counts for that specific file to avoid misleading reports.
+JVMs running at the same time can share the report too. Each one keeps its own counts in
+`execution-report-runs/`, and every flush adds them up.
+
+**When the source changes:** line numbers may have shifted, so counts from before and after an edit
+are never added together. If a source file differs from the one an earlier run measured, the agent
+logs `Source drift while appending` and stops updating the report. Your application is not affected.
+Delete the report directory to start a new total. Runs with other `packages`, `exclude` or classpath
+settings cannot be combined either.
+
+For many parallel JVMs, such as a large test suite, `deltasOnly=true` avoids the merging: the list of
+lines is written once and each JVM only appends its own records. It writes no HTML page.
 
 <a id="manual-javaagent-workflow"></a>
 ### Manual `-javaagent` Workflow
@@ -393,15 +399,15 @@ To ensure data integrity, the agent calculates a CRC32 checksum for every source
 Download the agent from Maven Central:
 
 ```bash
-wget https://repo1.maven.org/maven2/io/github/sfkamath/jvm-hotpath-agent/0.2.10/jvm-hotpath-agent-0.2.10.jar
-export PATH_TO_AGENT_JAR="$PWD/jvm-hotpath-agent-0.2.10.jar"
+wget https://repo1.maven.org/maven2/io/github/sfkamath/jvm-hotpath-agent/0.3.0/jvm-hotpath-agent-0.3.0.jar
+export PATH_TO_AGENT_JAR="$PWD/jvm-hotpath-agent-0.3.0.jar"
 ```
 
 Or build locally:
 
 ```bash
 mvn clean package -DskipTests
-export PATH_TO_AGENT_JAR="$PWD/agent/target/jvm-hotpath-agent-0.2.10.jar"
+export PATH_TO_AGENT_JAR="$PWD/agent/target/jvm-hotpath-agent-0.3.0.jar"
 ```
 
 Run with single-source config:
@@ -409,6 +415,15 @@ Run with single-source config:
 ```bash
 java -javaagent:${PATH_TO_AGENT_JAR}=packages=com.example,sourcepath=src/main/java,flushInterval=5,output=target/site/jvm-hotpath/execution-report.html -jar your-app.jar
 ```
+
+To keep a short-lived application JVM available for live inspection, opt in and start the server:
+
+```bash
+java -javaagent:${PATH_TO_AGENT_JAR}=packages=com.example,sourcepath=src/main/java,port=0,keepAlive=true -jar your-app.jar
+```
+
+The agent writes the ephemeral server port to `.hotpath-port`. Stop the JVM with Ctrl-C or SIGTERM.
+Without `port=`, `keepAlive=true` is ignored with a warning.
 
 Report output: `target/site/jvm-hotpath/execution-report.html`
 
@@ -427,59 +442,127 @@ Smart defaults (plugin workflow):
 
 - `packages`: starts with your project `groupId`
 - `sourcepath`: starts with compile source roots (typically `src/main/java`)
-- `output`: defaults to `target/site/jvm-hotpath/execution-report.html`
+- `output`: defaults to `site/jvm-hotpath/execution-report.html` under `target/` (Maven) or `build/` (Gradle)
 - `flushInterval`: defaults to `0` (set to `5` for live updates)
 
-Use the table below as the full reference.
+### Coverage denominator and `classpath`
 
-| Option | Scope | Agent Arg | Maven Plugin Config | Notes |
-| :--- | :--- | :--- | :--- | :--- |
-| `packages` | Agent + Plugin | `packages=` | `jvm-hotpath.packages` / `<packages>` | Plugin seeds with project `groupId`, then appends configured values. |
-| `exclude` | Agent + Plugin | `exclude=` | `jvm-hotpath.exclude` / `<exclude>` | Exclusion list passed through to agent. |
-| `flushInterval` | Agent + Plugin | `flushInterval=` | `jvm-hotpath.flushInterval` / `<flushInterval>` | Interval in seconds. Default `0` (no periodic flush). |
-| `output` | Agent + Plugin | `output=` | `jvm-hotpath.output` / `<output>` | Default `target/site/jvm-hotpath/execution-report.html`. |
-| `sourcepath` | Agent + Plugin | `sourcepath=` | `jvm-hotpath.sourcepath` / `<sourcepath>` | Supports directories and source archives (`.jar`/`.zip`). |
-| `verbose` | Agent + Plugin | `verbose=` | `jvm-hotpath.verbose` / `<verbose>` | Extra instrumentation/flush logging. |
-| `keepAlive` | Agent + Plugin | `keepAlive=` | `jvm-hotpath.keepAlive` / `<keepAlive>` | Agent default is `true`; plugin emits when enabled. |
-| `append` | Agent + Plugin | `append=` | `jvm-hotpath.append` / `<append>` | If `true`, loads existing report counts at startup to accumulate across runs. |
-| `instrumentTests` | Plugin only | n/a | `jvm-hotpath.instrumentTests` / `<instrumentTests>` | Attach the agent to test tasks. Default `false`. |
-| `mainClass` | Plugin only | n/a | `jvm-hotpath.mainClass` / `<mainClass>` | Populates `exec.mainClass` for `exec:exec`. |
-| `includes` | Plugin only | n/a | `<includes>` | Resolves dependency sources and appends them to `sourcepath`. |
-| `propertyName` | Plugin only | n/a | `jvm-hotpath.propertyName` / `<propertyName>` | Target property for injected `-javaagent` string (default `argLine`, or `jvmHotpathAgentArg` when `instrumentTests=false`). |
-| `skip` | Plugin only | n/a | `jvm-hotpath.skip` / `<skip>` | Skips plugin execution. |
+The report divides executed lines by the *instrumentable* lines of every class on the classpath,
+scanned from the classfiles before anything loads. That is what lets a dependency class nothing
+calls report `0%` instead of vanishing from the report altogether — the question a library-reach
+report exists to answer.
+
+The scan reads `java.class.path` by default, including the entries a jar's manifest lists, which is
+where Surefire puts them. Some launchers do not put the real classpath there at all:
+a Gradle test worker's `java.class.path` is the worker bootstrap, and the test classpath is handed
+to a child classloader. Classes then load and execute normally but have nothing to divide by, so
+whole dependency modules report executed lines with no percentage. Pass the classpath explicitly:
+
+```
+-javaagent:jvm-hotpath-agent.jar=packages=com.example,sourcepath=src/main/java,classpath=/libs/a.jar:/libs/b.jar
+```
+
+Inventorying is a passive `LineNumberTable` read and never a transform, so it is safe for
+`classpath` to be wider than what you instrument. In a multi-module build, passing the union of
+every suite's runtime classpath makes the denominator describe the library surface rather than
+whichever suite happened to run.
+
+When several JVMs append to one report (`append=true`), each one seeds its inventory from the
+existing report as well as from its own classpath, so a module only one suite carries keeps its
+denominator in the merged result.
+
+Use the table below as the full reference. `mvn jvm-hotpath:help` and `./gradlew hotpathHelp` print the
+same options in the terminal.
+
+<!-- hotpath-options:start -->
+| Option | Scope | Agent arg | Maven property / element | Default | Description |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `packages` | Agent + Plugin | `packages=` | `jvm-hotpath.packages` / `<packages>` | all classes; plugins: the project's own group, plus any configured | Packages to instrument (prefix match). |
+| `exclude` | Agent + Plugin | `exclude=` | `jvm-hotpath.exclude` / `<exclude>` | none | Packages to leave out of instrumentation. |
+| `output` | Agent + Plugin | `output=` | `jvm-hotpath.output` / `<output>` | target/site/jvm-hotpath/execution-report.html | Report path. |
+| `sourcepath` | Agent + Plugin | `sourcepath=` | `jvm-hotpath.sourcepath` / `<sourcepath>` | none; plugins: the project's source roots, plus any configured | Source roots (directories, .jar or .zip), path-separator delimited. |
+| `classpath` | Agent only | `classpath=` | n/a | the JVM's java.class.path | Classpath the coverage denominator is built from. Pass it when the launcher hides the real one. |
+| `exclusions` | Agent + Plugin | `exclusions=` | `jvm-hotpath.exclusions` / `<exclusions>` | none | Properties file whose generatedMarkers list adds class-name markers of generated classes to skip, on top of the bundled ones. |
+| `projectGraph` | Agent only | `projectGraph=` | n/a | none | Project graph file to embed in the report. The plugins set it themselves. |
+| `flushInterval` | Agent + Plugin | `flushInterval=` | `jvm-hotpath.flushInterval` / `<flushInterval>` | 0 | Regenerate the report every N seconds. |
+| `append` | Agent + Plugin | `append=` | `jvm-hotpath.append` / `<append>` | false | true: accumulate counts across JVM runs. false: each run starts a fresh report and delta stream. |
+| `deltasOnly` | Agent + Plugin | `deltasOnly=` | `jvm-hotpath.deltasOnly` / `<deltasOnly>` | false | true: write the output's zero-count base snapshot (the line inventory) once, shared only by JVMs whose source fingerprints match, then append only each JVM's records: START, LIVE deltas, FINAL at shutdown. No per-JVM contributions, merges, snapshot rewrites or page, so parallel JVMs share one output and contend only for the journal append. Start each run with an empty output directory. |
+| `keepAlive` | Agent + Plugin | `keepAlive=` | `jvm-hotpath.keepAlive` / `<keepAlive>` | false; plugins: false | Keep the JVM alive after the application finishes, to watch it idle through the live report server. Requires port=; ignored with a warning otherwise. Stop with Ctrl-C/SIGTERM. See docs/keep-alive.md. |
+| `html` | Agent + Plugin | `html=` | `jvm-hotpath.html` / `<html>` | true | false: skip the HTML page. The JSON, JSONP and delta files are still written, and the HTML can be rendered after the run with --from-runs=<report.html>. |
+| `port` | Agent + Plugin | `port=` | `jvm-hotpath.port` / `<port>` | -1 | Live-report server port; -1 starts none. |
+| `verbose` | Agent + Plugin | `verbose=` | `jvm-hotpath.verbose` / `<verbose>` | false | Extra instrumentation and flush logging. |
+| `instrumentDuringTests` | Plugin only | n/a | `jvm-hotpath.instrumentDuringTests` / `<instrumentDuringTests>` | false | Also attach the agent while the tests run (Surefire/Failsafe, Gradle test tasks), not only on application runs. Your main code is measured either way. Replaces instrumentTests, which is still read, with a deprecation warning. |
+| `mainClass` | Plugin only | n/a | `jvm-hotpath.mainClass` / `<mainClass>` | inferred | Main class hint for exec-maven-plugin; inferred from common properties when unset. |
+| `includes` | Plugin only | n/a | `<includes>` | none | Dependencies whose sources are resolved onto the sourcepath and optionally instrumented. |
+| `propertyName` | Plugin only | n/a | `jvm-hotpath.propertyName` / `<propertyName>` | argLine | Maven property that receives the -javaagent string. Without instrumentDuringTests, argLine is replaced by jvmHotpathAgentArg. |
+| `skip` | Plugin only | n/a | `jvm-hotpath.skip` / `<skip>` | false | Skip the plugin entirely. |
+<!-- hotpath-options:end -->
 
 ## Report and Output
 
 ### Viewing the Report
 
 1.  Open the generated `target/site/jvm-hotpath/execution-report.html` file in any modern web browser.
-2.  If `flushInterval` is set, the report will automatically poll for updates from a sibling `execution-report.js` file.
-3.  **No Web Server Required**: Thanks to the JSONP implementation, live updates work even when the file is opened directly from disk (`file://` protocol).
+2.  If `flushInterval` is set, an open report picks up new counts by polling the sibling `execution-report.js` file.
+3.  **No Web Server Required**: That works even when the file is opened directly from disk (`file://` protocol). To stream changes as they are flushed, also set `port` (`port=0` picks a free one). The server only listens on this machine.
 4.  If you open the report from disk and nothing renders, hard-refresh once (the `report-app.js` bundle is copied alongside the report and may be cached).
+
+### Reading the Report
+
+The tree lists two columns per row. **Hits** is the execution count. **Cov** is executed lines over
+instrumented lines, and has three states that mean different things:
+
+| Cell | Meaning |
+| :--- | :--- |
+| `42%` | That share of the class's instrumentable lines executed. |
+| `x` | The package was excluded from instrumentation by the profiled build (`exclude=`). |
+| `-` | No instrumented-line inventory for the file - **unknown**, which is not the same as unused. |
+
+Colour is one ramp used twice, inverted for coverage, so red always means "look here": on **Hits**
+red is the hottest line, on **Cov** red is the least-used code. The legend labels both, which is
+why its two axes run in opposite directions. In the gutter, a filled swatch is an execution count
+and an outlined `0` is a line that was instrumented and never ran - deliberately off the ramp,
+since zero is not a low frequency. A line with no marker was never instrumented at all. A `—` marks
+a line that was not measured: its class loaded without counters, because its class loader cannot see
+the agent or its bytecode could not be rewritten. Those lines are listed in `unmeasuredLineNumbers`,
+with the cause in `unmeasuredReason`, and left out of the coverage figures. `classLoads` counts the
+classes in scope that loaded and how many of them were measured.
+
+The status bar carries the run's headline figure - executed over instrumented lines for the whole
+run, plus how many files could be measured at all - alongside when the data was generated and
+which packages were excluded. That figure describes the run: it does not move when the `All files`
+toggle changes the view, and it is not re-based by diff mode, which reports separately on the
+right.
 
 ### Report Artifacts
 
-The agent produces both human-readable and machine-readable output in the `target/site/jvm-hotpath/` directory:
+The agent produces both human-readable and machine-readable output in the report directory:
 
 #### Primary Outputs
 - **`execution-report.html`**: The interactive web UI for developers. Self-contained with the initial data snapshot.
 - **`execution-report.json`**: Pure JSON data for machine consumption (CI pipelines, LLM analysis, etc.).
+- **`execution-report-deltas.jsonl`**: One JSON record per flush, with only what changed since the last one.
 
 #### Supporting Assets
 - **`execution-report.js`**: A JSONP wrapper used by the HTML report for live updates without a web server.
 - **`report-app.js`**: The bundled Vue.js runtime used by the HTML UI.
+- **`execution-project-graph.json`**: How your projects depend on each other, written by the Maven and Gradle plugins. See [docs/project-graph.md](docs/project-graph.md).
+- **`execution-report-runs/`**: Each JVM's own counts, with `append=true`.
 
-The JSON payload format is optimized for clarity:
+The main fields of the JSON report:
 
 ```json
 {
   "generatedAt": 1700000000000,
   "files": [
     {
-      "path": "com/example/Foo.java", 
+      "path": "com/example/Foo.java",
       "project": "my-module",
-      "counts": { "12": 3, "13": 47293 }, 
-      "content": "..." 
+      "counts": { "12": 3, "13": 47293 },
+      "instrumentedLines": 3,
+      "coveredLines": 2,
+      "instrumentedLineNumbers": [12, 13, 15],
+      "content": "..."
     }
   ]
 }
@@ -493,6 +576,12 @@ If you have a saved `execution-report.json` file and want to regenerate the HTML
 
 ```bash
 java -jar ${PATH_TO_AGENT_JAR} --data=target/site/jvm-hotpath/execution-report.json --output=target/site/jvm-hotpath/new-report.html
+```
+
+With `append=true` and `html=false`, the page is left out while the JVMs run. Render it once they finish:
+
+```bash
+java -jar ${PATH_TO_AGENT_JAR} --from-runs=target/site/jvm-hotpath/execution-report.html
 ```
 
 <a id="cli-analysis-with-jq"></a>
@@ -530,10 +619,10 @@ Example output:
 
 ## Development
 
-- **Development JDK:** Java 21
+- **Development JDK:** Java 21 or later
 - **Bytecode Target:** Java 11 (for maximum runtime compatibility)
-- **Instrumentation Engine:** ASM 9.9.1 (supports up to Java 24 bytecode)
-- **CI Testing Matrix:** Covers Java 11, 17, 21, 23 and 24.
+- **Instrumentation Engine:** ASM 9.11.1 (supports Java 27 bytecode)
+- **CI Testing Matrix:** Covers Java 11, 17, 21, 25 and 27.
 
 To build the agent JAR (shaded with all dependencies):
 
@@ -541,17 +630,17 @@ To build the agent JAR (shaded with all dependencies):
 mvn clean package -DskipTests
 ```
 
-The resulting JAR will be at `agent/target/jvm-hotpath-agent-0.2.10.jar`.
+The resulting JAR will be at `agent/target/jvm-hotpath-agent-${revision}.jar`.
 
-> **Frontend build:** The report UI lives in `report-ui/` and is bundled via Vite. `mvn clean package` runs `frontend-maven-plugin` to execute `npm install`/`npm run build` inside that folder before packaging, producing a browser-safe `report-app.js` (IIFE bundle). When iterating on the UI you can run `npm install && npm run build` manually from `report-ui/` to refresh the bundled asset.
+> **Frontend build:** The report UI lives in `agent/report-ui/` and is bundled via Vite. `mvn clean package` runs `frontend-maven-plugin` to execute `pnpm install --frozen-lockfile`/`pnpm run build` through Corepack inside that folder before packaging, producing a browser-safe `report-app.js` (IIFE bundle). When iterating on the UI you can run `corepack pnpm install --frozen-lockfile && corepack pnpm run build` manually from `agent/report-ui/` to refresh the bundled asset.
 
-> **Java 25 Note:** Support for Java 25 is currently blocked until the ASM project releases a version that supports the finalized Java 25 bytecode specification. Using the agent on a Java 25 JVM will likely result in an `UnsupportedClassVersionError` during instrumentation.
+
 
 ## Internal Safety Mechanisms
 
-- **Filesystem-as-Truth Filtering**: The agent only instruments classes if their corresponding `.java` source file is found in the `sourcepath`. This automatically excludes standard libraries, third-party dependencies, and test frameworks (JUnit, Mockito) without manual configuration.
-- **Infrastructure Exclusions**: Core framework classes (e.g., `io.micronaut`, `io.netty`) and generated proxy classes (e.g., `$Definition`, `$$EnhancerBySpring`) are automatically excluded to prevent interference with application lifecycles.
-- **Non-Daemon Threads**: The agent starts a non-daemon "heartbeat" thread (configurable via `keepAlive`) to ensure the JVM stays alive for monitoring even if the application's main thread completes.
+- **Source-Based Filtering**: With `sourcepath` set, only classes whose `.java` file is found there are instrumented. This leaves out third-party dependencies and test frameworks without manual configuration.
+- **Built-In Exclusions**: JDK classes and the agent's own classes are never instrumented. Neither are classes generated by Micronaut and Spring (e.g., `$Definition`, `$$SpringCGLIB$$`); add your own markers with `exclusions`.
+- **Keep-alive (opt-in)**: Set `keepAlive=true` with `port=<n>` to keep the JVM and live report server available after the application finishes. It defaults to `false` and parks silently until shutdown.
 - **Robustness**: Instrumentation is wrapped in `Throwable` blocks to prevent bytecode errors from crashing the application.
 
 ## Contributing

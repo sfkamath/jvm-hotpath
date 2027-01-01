@@ -14,12 +14,32 @@
     <artifactId>jvm-hotpath-integration-tests-micronaut</artifactId>
 
     <properties>
-        <micronaut.version>4.10.18</micronaut.version>
-        <micronaut-test.version>4.10.3</micronaut-test.version>
-        <jakarta-annotation.version>2.1.1</jakarta-annotation.version>
+        <!-- keep in sync with gradle.properties (micronaut4/nitrite4/jakartaAnnotation4) -->
+        <micronaut.version>4.10.28</micronaut.version>
+        <nitrite.version>5.4.2</nitrite.version>
+        <jakarta-annotation.version>3.0.0</jakarta-annotation.version>
         <maven.deploy.skip>true</maven.deploy.skip>
         <maven.install.skip>true</maven.install.skip>
+        <!-- Never shipped, so never scanned; overrides the parent's dependency-check profile. -->
+        <dependency-check.skip>true</dependency-check.skip>
     </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>io.micronaut.platform</groupId>
+                <artifactId>micronaut-platform</artifactId>
+                <version>${micronaut.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>jakarta.annotation</groupId>
+                <artifactId>jakarta.annotation-api</artifactId>
+                <version>${jakarta-annotation.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <dependencies>
         <dependency>
@@ -30,35 +50,31 @@
         <dependency>
             <groupId>org.dizitart</groupId>
             <artifactId>nitrite</artifactId>
-            <version>4.3.2</version>
+            <version>${nitrite.version}</version>
         </dependency>
         <dependency>
             <groupId>org.dizitart</groupId>
             <artifactId>nitrite</artifactId>
-            <version>4.3.2</version>
+            <version>${nitrite.version}</version>
             <classifier>sources</classifier>
             <scope>provided</scope>
         </dependency>
         <dependency>
             <groupId>io.micronaut</groupId>
             <artifactId>micronaut-http-server-netty</artifactId>
-            <version>${micronaut.version}</version>
         </dependency>
         <dependency>
             <groupId>io.micronaut</groupId>
             <artifactId>micronaut-jackson-databind</artifactId>
-            <version>${micronaut.version}</version>
         </dependency>
         <dependency>
             <groupId>io.micronaut</groupId>
             <artifactId>micronaut-http-client</artifactId>
-            <version>${micronaut.version}</version>
             <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>io.micronaut.test</groupId>
             <artifactId>micronaut-test-junit5</artifactId>
-            <version>${micronaut-test.version}</version>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -78,7 +94,6 @@
                         <path>
                             <groupId>io.micronaut</groupId>
                             <artifactId>micronaut-inject-java</artifactId>
-                            <version>${micronaut.version}</version>
                         </path>
                     </annotationProcessorPaths>
                 </configuration>
@@ -111,8 +126,9 @@
                     <sourcepath>src/main/java:${org.dizitart:nitrite:jar:sources}</sourcepath>
                     <verbose>false</verbose>
                     <flushInterval>0</flushInterval>
+                    <exclusions>src/test/resources/hotpath-exclusions.properties</exclusions>
                     <mainClass>io.github.sfkamath.jvmhotpath.sample.micronaut.MainClassProbe</mainClass>
-                    <instrumentTests>true</instrumentTests>
+                    <instrumentDuringTests>true</instrumentDuringTests>
                 </configuration>
             </plugin>
             <plugin>
@@ -128,6 +144,9 @@
                 </executions>
                 <configuration>
                     <argLine>${argLine}</argLine>
+                    <systemPropertyVariables>
+                        <jvmHotpathTestSourcepath>${project.basedir}/src/main/java${path.separator}${org.dizitart:nitrite:jar:sources}</jvmHotpathTestSourcepath>
+                    </systemPropertyVariables>
                 </configuration>
             </plugin>
             <plugin>
@@ -135,17 +154,18 @@
                 <artifactId>frontend-maven-plugin</artifactId>
                 <configuration>
                     <workingDirectory>../agent/report-ui</workingDirectory>
-                    <installDirectory>../agent/target/node</installDirectory>
+                    <installDirectory>../agent/.node</installDirectory>
                 </configuration>
                 <executions>
+                    <!-- The shared suite reads reports from earlier fixture modules in the reactor. -->
                     <execution>
                         <id>ui-e2e-tests</id>
                         <phase>verify</phase>
                         <goals>
-                            <goal>npm</goal>
+                            <goal>corepack</goal>
                         </goals>
                         <configuration>
-                            <arguments>run test:e2e</arguments>
+                            <arguments>pnpm run test:e2e</arguments>
                             <skip>${skipTests}</skip>
                         </configuration>
                     </execution>

@@ -1,5 +1,5 @@
 plugins {
-    id("com.github.ben-manes.versions") version "0.53.0"
+    id("io.github.ben-manes.versions") version "0.67.0"
 }
 
 // Root build.gradle.kts for JVM Hotpath

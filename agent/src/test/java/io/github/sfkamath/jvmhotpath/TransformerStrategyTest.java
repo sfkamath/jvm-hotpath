@@ -1,6 +1,8 @@
 package io.github.sfkamath.jvmhotpath;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
@@ -110,9 +112,11 @@ class TransformerStrategyTest {
    * "fixture/TypeB")}. COMPUTE_MAXS keeps the existing frame untouched.
    */
   private byte[] generateSubject() {
-    // COMPUTE_FRAMES is used here only to generate the original (pre-instrumentation) bytecode with
-    // correct stack map frames. The getCommonSuperClass override prevents Class.forName on fixture
-    // types that are not on the system classpath.
+    /*
+     * COMPUTE_FRAMES is used here only to generate the original (pre-instrumentation) bytecode with
+     * correct stack map frames. The getCommonSuperClass override prevents Class.forName on fixture
+     * types that are not on the system classpath.
+     */
     ClassWriter cw =
         new ClassWriter(ClassWriter.COMPUTE_FRAMES) {
           @Override
@@ -252,7 +256,7 @@ class TransformerStrategyTest {
    * instrumented.
    */
   @Test
-  void computeFrames_callsGetCommonSuperClassAtBranchMerge() {
+  void computeFramesCallsGetCommonSuperClassAtBranchMerge() {
     byte[] subject = generateSubject();
     AtomicBoolean queried = new AtomicBoolean(false);
 
@@ -280,7 +284,7 @@ class TransformerStrategyTest {
    * and keeps existing stack-map frames. This eliminates the re-entrancy class-loading hazard.
    */
   @Test
-  void computeMaxs_neverCallsGetCommonSuperClass() {
+  void computeMaxsNeverCallsGetCommonSuperClass() {
     byte[] subject = generateSubject();
     AtomicBoolean queried = new AtomicBoolean(false);
 
@@ -306,7 +310,7 @@ class TransformerStrategyTest {
    * valid after instrumentation because our injected static call does not alter the frame state.
    */
   @Test
-  void computeMaxs_instrumentedBranchMergeClassLoadsWithoutVerifyError() throws Exception {
+  void computeMaxsInstrumentedBranchMergeClassLoadsWithoutVerifyError() throws Exception {
     byte[] instrumented = instrumentWithComputeMaxs(generateSubject(), "fixture/Subject");
 
     FixtureClassLoader loader =
@@ -329,7 +333,7 @@ class TransformerStrategyTest {
    * three instrumented lines. Verifies end-to-end that the injected bytecode records correctly.
    */
   @Test
-  void computeMaxs_recordsCorrectExecutionCountsOnBothBranches() throws Exception {
+  void computeMaxsRecordsCorrectExecutionCountsOnBothBranches() throws Exception {
     byte[] instrumented = instrumentWithComputeMaxs(generateSubject(), "fixture/Subject");
 
     FixtureClassLoader loader =

@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.github.sfkamath.jvmhotpath.ReportGenerator;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.logging.Logger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.dizitart.no2.Nitrite;
@@ -17,6 +18,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class NitriteAgentIT {
+
+  private static final Logger LOGGER = Logger.getLogger(NitriteAgentIT.class.getName());
 
   @TempDir Path tempDir;
 
@@ -39,30 +42,41 @@ class NitriteAgentIT {
       }
     }
 
-    Path htmlReport = Path.of("target/site/jvm-hotpath/execution-report.html");
-    ReportGenerator.generateHtmlReport(htmlReport.toString(), "", false);
+    Path reportDirectory =
+        Path.of(System.getProperty("jvmHotpathTestReportDirectory", "target/site/jvm-hotpath"));
+    Path htmlReport = reportDirectory.resolve("execution-report.html");
+    String sourcePath = System.getProperty("jvmHotpathTestSourcepath", "");
+    ReportGenerator.generateHtmlReport(htmlReport.toString(), sourcePath, false, true);
 
-    Path jsonReport = Path.of("target/site/jvm-hotpath/execution-report.json");
+    Path jsonReport = reportDirectory.resolve("execution-report.json");
     assertTrue(Files.exists(jsonReport), "Report JSON should exist");
 
     String json = Files.readString(jsonReport);
 
-    long compoundIndexCount = maxCountForFile(json, "CompoundIndex.java");
-    long singleFieldIndexCount = maxCountForFile(json, "SingleFieldIndex.java");
+    long indexManagerCount = maxCountForFile(json, "IndexManager.java");
+    long docIndexWriterCount = maxCountForFile(json, "DocumentIndexWriter.java");
 
-    System.out.println("CompoundIndex max count: " + compoundIndexCount);
-    System.out.println("SingleFieldIndex max count: " + singleFieldIndexCount);
+    LOGGER.info("IndexManager max count: " + indexManagerCount);
+    LOGGER.info("DocumentIndexWriter max count: " + docIndexWriterCount);
 
-    assertTrue(json.contains("CompoundIndex.java"), "CompoundIndex.java should be in the report");
+    assertTrue(json.contains("IndexManager.java"), "IndexManager.java should be in the report");
     assertTrue(
-        compoundIndexCount > 0,
-        "CompoundIndex should have recorded counts, but was " + compoundIndexCount);
+        indexManagerCount > 0,
+        "IndexManager should have recorded counts, but was " + indexManagerCount);
 
     assertTrue(
-        json.contains("SingleFieldIndex.java"), "SingleFieldIndex.java should be in the report");
+        json.contains("DocumentIndexWriter.java"),
+        "DocumentIndexWriter.java should be in the report");
     assertTrue(
-        singleFieldIndexCount > 0,
-        "SingleFieldIndex should have recorded counts, but was " + singleFieldIndexCount);
+        docIndexWriterCount > 0,
+        "DocumentIndexWriter should have recorded counts, but was " + docIndexWriterCount);
+
+    // The exclusions file marks DocumentUtils, which Nitrite runs on every write. Its source is
+    // still
+    // listed (every file on the sourcepath is), but it was never instrumented.
+    assertTrue(
+        maxCountForFile(json, "DocumentUtils.java") <= 0,
+        "DocumentUtils is excluded by the exclusions file and must have no counts.");
   }
 
   private static long maxCountForFile(String json, String fileName) {

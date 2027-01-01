@@ -15,6 +15,7 @@ for (const report of reports) {
     const fileUrl = `file://${report.path}`;
     await page.goto(fileUrl);
     await page.waitForSelector('#app');
+    await page.getByTestId('all-files-toggle').click();
 
     const countBadge = page.getByTestId('node-count').first();
     await expect(countBadge).toBeVisible();
@@ -54,3 +55,50 @@ for (const report of reports) {
     await expect(page.locator('.sidebar-header')).toContainText('All files');
   });
 }
+
+test('filters files by hits since the baseline and restores them on live updates', { tag: '@fastLoop' }, async ({ page }) => {
+  const template = path.join(projectRoot, 'agent/target/classes/io/github/sfkamath/jvmhotpath/report-template.html');
+  await page.goto(`file://${template}`);
+
+  const publish = (activeHits: number, idleHits: number, coldHits: number) => page.evaluate(
+    ({ activeHits, idleHits, coldHits }) => {
+      const files = [
+        { path: 'Active.java', counts: { 1: activeHits }, content: 'class Active {}' },
+        { path: 'Idle.java', counts: { 1: idleHits }, content: 'class Idle {}' },
+        { path: 'Cold.java', counts: { 1: coldHits }, content: 'class Cold {}' },
+      ].map(file => ({ ...file, project: 'app' }));
+      window.loadExecutionData?.({ generatedAt: 0, files });
+    },
+    { activeHits, idleHits, coldHits }
+  );
+
+  const files = page.getByTestId('tree-file').getByTestId('node-name');
+  const allFiles = page.getByTestId('all-files-toggle');
+  const reset = page.getByTestId('diff-mode-toggle');
+  await publish(12, 40, 0);
+  await expect(files).toHaveText(['Active.java', 'Idle.java']);
+
+  await reset.click();
+  await expect(files).toHaveCount(0);
+  await publish(15, 40, 2);
+  await expect(files).toHaveText(['Active.java', 'Cold.java']);
+  const fileRows = page.getByTestId('tree-file');
+  await expect(fileRows.filter({ hasText: 'Active.java' })).toHaveClass(/\bflash\b/);
+  await expect(fileRows.filter({ hasText: 'Cold.java' })).toHaveClass(/\bflash\b/);
+  await expect(page.getByTestId('node-count').first()).toHaveText('5');
+  await expect(page.getByTestId('status-total')).toHaveText('Session 5');
+
+  await allFiles.click();
+  await expect(files).toHaveText(['Active.java', 'Cold.java', 'Idle.java']);
+  await expect(page.getByTestId('node-count').first()).toHaveText('5');
+  await allFiles.click();
+
+  await reset.click();
+  await expect(files).toHaveCount(0);
+  await publish(15, 41, 2);
+  await expect(files).toHaveText(['Idle.java']);
+  await expect(page.getByTestId('node-count').first()).toHaveText('1');
+
+  await page.getByTestId('diff-mode-clear').click();
+  await expect(files).toHaveText(['Active.java', 'Cold.java', 'Idle.java']);
+});

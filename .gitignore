@@ -1,8 +1,10 @@
 **/node_modules/
+__pycache__/
 **/dist/
 **/target/
 *.versionsBackup
 release.properties
+*.log
 .DS_Store
 .idea/
 *.iml
@@ -14,9 +16,13 @@ release.properties
 workspace/
 .gradle/
 build/
+.java-matrix/
 !.mvn/wrapper/maven-wrapper.jar
 !gradle/wrapper/gradle-wrapper.jar
 !**/src/main/**/target/
 !**/src/test/**/target/
 !**/src/main/**/build/
 !**/src/test/**/build/
+# Added by code-review-graph
+.code-review-graph/
+.node/

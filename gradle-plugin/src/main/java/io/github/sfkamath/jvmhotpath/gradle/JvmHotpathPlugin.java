@@ -1,16 +1,44 @@
 package io.github.sfkamath.jvmhotpath.gradle;
 
+import io.github.sfkamath.jvmhotpath.AgentHelp;
+import io.github.sfkamath.jvmhotpath.HotpathOption;
+import io.github.sfkamath.jvmhotpath.ProjectGraph;
+import java.beans.Introspector;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.stream.Collectors;
+import org.gradle.api.Action;
 import org.gradle.api.JavaVersion;
 import org.gradle.api.Plugin;
 import org.gradle.api.Project;
+import org.gradle.api.Task;
 import org.gradle.api.artifacts.Configuration;
+import org.gradle.api.artifacts.component.ComponentIdentifier;
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier;
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier;
+import org.gradle.api.artifacts.result.DependencyResult;
+import org.gradle.api.artifacts.result.ResolvedComponentResult;
+import org.gradle.api.artifacts.result.ResolvedDependencyResult;
 import org.gradle.api.file.FileCollection;
+import org.gradle.api.logging.Logger;
+import org.gradle.api.plugins.JavaPlugin;
+import org.gradle.api.plugins.JavaPluginExtension;
+import org.gradle.api.provider.Property;
+import org.gradle.api.provider.Provider;
+import org.gradle.api.provider.ProviderFactory;
+import org.gradle.api.tasks.SourceSet;
 import org.gradle.api.tasks.testing.Test;
 import org.gradle.process.JavaForkOptions;
 
@@ -21,6 +49,51 @@ import org.gradle.process.JavaForkOptions;
  * enabling real-time line-level execution frequency analysis.
  */
 public class JvmHotpathPlugin implements Plugin<Project> {
+
+  /**
+   * Lists the {@code jvmHotpath { }} properties, split into those passed to the agent as the option
+   * of the same name and plugin-only ones. All are optional; descriptions come from {@link
+   * HotpathOption}.
+   */
+  static String extensionHelp() {
+    List<HotpathOption> options =
+        Arrays.stream(JvmHotpathExtension.class.getMethods())
+            .filter(m -> Property.class.isAssignableFrom(m.getReturnType()))
+            .filter(m -> !m.isAnnotationPresent(Deprecated.class))
+            .map(m -> Introspector.decapitalize(m.getName().substring(3)))
+            .sorted()
+            .map(name -> HotpathOption.of(name).orElseThrow())
+            .collect(Collectors.toList());
+    StringBuilder text = new StringBuilder("Gradle plugin: jvmHotpath { } extension\n\n");
+    appendGroup(
+        text, "Optional, passed to the agent as the option of the same name", options, false);
+    appendGroup(text, "Optional, plugin-only", options, true);
+    return text.toString();
+  }
+
+  private static void appendGroup(
+      StringBuilder text, String heading, List<HotpathOption> options, boolean pluginOnly) {
+    text.append(heading).append(":\n");
+    for (HotpathOption option : options) {
+      if ((option.scope() == HotpathOption.Scope.PLUGIN_ONLY) == pluginOnly) {
+        text.append(option.key())
+            .append("\n    ")
+            .append(AgentHelp.describe(option, true).replace("\n", "\n    "))
+            .append('\n');
+      }
+    }
+    text.append('\n');
+  }
+
+  /** {@code instrumentDuringTests}, or its deprecated old name {@code instrumentTests}, warning. */
+  static boolean instrumentDuringTests(JvmHotpathExtension extension, Logger logger) {
+    Property<Boolean> deprecated = extension.getInstrumentTests();
+    if (deprecated.isPresent()) {
+      logger.warn("jvm-hotpath: instrumentTests is deprecated; use instrumentDuringTests.");
+      return extension.getInstrumentDuringTests().get() || deprecated.get();
+    }
+    return extension.getInstrumentDuringTests().get();
+  }
 
   /** Creates a new instance of the plugin. */
   public JvmHotpathPlugin() {}
@@ -45,109 +118,123 @@ public class JvmHotpathPlugin implements Plugin<Project> {
             task -> {
               task.setGroup("Help");
               task.setDescription(
-                  "Prints a jq query for analysing execution-report.json from the terminal.");
-              task.doLast(
-                  t -> {
-                    String reportPath = extension.getOutput().getOrElse("");
-                    String examplePath =
-                        reportPath.isEmpty()
-                            ? "path/to/execution-report.json"
-                            : reportPath.replace(".html", ".json");
-                    t.getLogger()
-                        .lifecycle(
-                            "\nJVM Hotpath — CLI Analysis"
-                                + "\n--------------------------"
-                                + "\nTop 20 hottest lines across all instrumented files:\n"
-                                + "\n  jq '[.files[] | select((.counts | length) > 0)"
-                                + " | {path: .path, counts: .counts | to_entries}"
-                                + " | .counts[] as $c | {file: .path, line: $c.key|tonumber, hits: $c.value}]"
-                                + " | sort_by(.hits) | reverse | .[0:20]' "
-                                + examplePath
-                                + "\n\nFor a full breakdown of the query see:"
-                                + "\n  https://github.com/sfkamath/jvm-hotpath#cli-analysis-with-jq\n");
-                  });
+                  "Prints the agent and plugin options, and a jq query for analysing"
+                      + " execution-report.json from the terminal.");
+              task.doLast(t -> {
+                String reportPath = extension.getOutput().getOrElse("");
+                String examplePath =
+                    reportPath.isEmpty()
+                        ? "path/to/execution-report.json"
+                        : reportPath.replace(".html", ".json");
+                t.getLogger().lifecycle("\n" + extensionHelp() + "\n" + AgentHelp.agentOnlyText());
+                t.getLogger()
+                    .lifecycle(
+                        "\nJVM Hotpath — CLI Analysis"
+                            + "\n--------------------------"
+                            + "\nTop 20 hottest lines across all instrumented files:\n"
+                            + "\n  jq '[.files[] | select((.counts | length) > 0)"
+                            + " | {path: .path, counts: .counts | to_entries}"
+                            + " | .counts[] as $c | {file: .path, line: $c.key|tonumber, hits: $c.value}]"
+                            + " | sort_by(.hits) | reverse | .[0:20]' "
+                            + examplePath
+                            + "\n\nFor a full breakdown of the query see:"
+                            + "\n  https://github.com/sfkamath/jvm-hotpath#cli-analysis-with-jq\n");
+              });
             });
 
-    project.afterEvaluate(
-        p -> {
-          if (extension.getSkip().get()) {
-            p.getLogger().info("JVM Hotpath is skipped.");
-            return;
-          }
+    project.afterEvaluate(p -> {
+      if (extension.getSkip().get()) {
+        p.getLogger().info("JVM Hotpath is skipped.");
+        return;
+      }
 
-          FileCollection agentClasspath = agentConfig;
-          File agentJar = resolveAgentJar(agentClasspath);
+      FileCollection agentClasspath = agentConfig;
+      File agentJar = resolveAgentJar(agentClasspath);
 
-          if (agentJar == null || !agentJar.exists()) {
-            throw new IllegalStateException(
-                "Could not find jvm-hotpath-agent JAR. Ensure the dependency is resolvable.");
-          }
+      if (agentJar == null || !agentJar.exists()) {
+        throw new IllegalStateException(
+            "Could not find jvm-hotpath-agent JAR. Ensure the dependency is resolvable.");
+      }
 
-          String agentArgs = buildAgentArgs(project, extension);
-          String fullAgentArg =
-              "-javaagent:"
-                  + agentJar.getAbsolutePath()
-                  + (agentArgs.isEmpty() ? "" : "=" + agentArgs);
+      Path projectGraphPath = resolveProjectGraphPath(project, extension);
+      String agentArgs = buildAgentArgs(project, extension, projectGraphPath);
+      String fullAgentArg =
+          "-javaagent:" + agentJar.getAbsolutePath() + (agentArgs.isEmpty() ? "" : "=" + agentArgs);
 
-          p.getLogger().info("JVM Hotpath configured.");
-          p.getLogger().info("Agent String: " + fullAgentArg);
-          if (extension.getVerbose().get()) {
-            p.getLogger().info("Packages: " + extension.getPackages().get());
-            p.getLogger().info("Sourcepath: " + collectSourcePaths(project, extension));
-          }
+      p.getLogger().info("JVM Hotpath configured.");
+      p.getLogger().info("Agent String: " + fullAgentArg);
+      if (extension.getVerbose().get()) {
+        p.getLogger().info("Packages: " + extension.getPackages().get());
+        p.getLogger().info("Sourcepath: " + collectSourcePaths(project, extension));
+      }
 
-          if (extension.getInstrumentTests().get()) {
-            configureTestTasks(p, extension, fullAgentArg);
-          }
-          configureJavaExecTasks(p, extension, fullAgentArg);
-          warnIfJmhAsmIncompatible(p);
-        });
+      if (instrumentDuringTests(extension, p.getLogger())) {
+        configureTestTasks(
+            p,
+            fullAgentArg,
+            projectGraphWriter(
+                p,
+                projectGraphPath,
+                List.of("testRuntimeClasspath", "runtimeClasspath", "compileClasspath")));
+      }
+      configureJavaExecTasks(
+          p,
+          fullAgentArg,
+          projectGraphWriter(p, projectGraphPath, List.of("runtimeClasspath", "compileClasspath")));
+      warnIfJmhAsmIncompatible(p);
+    });
   }
 
+  /**
+   * Each property's convention is its {@code jvm-hotpath.<key>} system property, else the default
+   * declared in {@link HotpathOption}. String options have no literal default: unset is {@code ""}
+   * and the plugin derives the value (packages from the group, output from the build directory).
+   */
   private void configureDefaults(Project project, JvmHotpathExtension extension) {
-    var providers = project.getProviders();
-    extension.getPackages().convention(providers.systemProperty("jvm-hotpath.packages").orElse(""));
-    extension.getExclude().convention(providers.systemProperty("jvm-hotpath.exclude").orElse(""));
-    extension
-        .getFlushInterval()
-        .convention(
-            providers.systemProperty("jvm-hotpath.flushInterval").map(Integer::parseInt).orElse(0));
-    extension.getOutput().convention(providers.systemProperty("jvm-hotpath.output").orElse(""));
-    extension
-        .getSourcepath()
-        .convention(providers.systemProperty("jvm-hotpath.sourcepath").orElse(""));
-    extension
-        .getVerbose()
-        .convention(
-            providers
-                .systemProperty("jvm-hotpath.verbose")
-                .map(Boolean::parseBoolean)
-                .orElse(false));
-    extension
-        .getKeepAlive()
-        .convention(
-            providers
-                .systemProperty("jvm-hotpath.keepAlive")
-                .map(Boolean::parseBoolean)
-                .orElse(false));
-    extension
-        .getAppend()
-        .convention(
-            providers
-                .systemProperty("jvm-hotpath.append")
-                .map(Boolean::parseBoolean)
-                .orElse(false));
+    ProviderFactory providers = project.getProviders();
+    text(providers, extension.getPackages(), HotpathOption.PACKAGES);
+    text(providers, extension.getExclude(), HotpathOption.EXCLUDE);
+    text(providers, extension.getExclusions(), HotpathOption.EXCLUSIONS);
+    number(providers, extension.getFlushInterval(), HotpathOption.FLUSH_INTERVAL);
+    text(providers, extension.getOutput(), HotpathOption.OUTPUT);
+    text(providers, extension.getSourcepath(), HotpathOption.SOURCEPATH);
+    flag(providers, extension.getVerbose(), HotpathOption.VERBOSE);
+    flag(providers, extension.getKeepAlive(), HotpathOption.KEEP_ALIVE);
+    flag(providers, extension.getHtml(), HotpathOption.HTML);
+    number(providers, extension.getPort(), HotpathOption.PORT);
+    flag(providers, extension.getAppend(), HotpathOption.APPEND);
+    flag(providers, extension.getDeltasOnly(), HotpathOption.DELTAS_ONLY);
+    flag(providers, extension.getInstrumentDuringTests(), HotpathOption.INSTRUMENT_DURING_TESTS);
     extension
         .getInstrumentTests()
         .convention(
-            providers
-                .systemProperty("jvm-hotpath.instrumentTests")
-                .map(Boolean::parseBoolean)
-                .orElse(false));
-    extension
-        .getSkip()
-        .convention(
-            providers.systemProperty("jvm-hotpath.skip").map(Boolean::parseBoolean).orElse(false));
+            providers.systemProperty("jvm-hotpath.instrumentTests").map(Boolean::parseBoolean));
+    flag(providers, extension.getSkip(), HotpathOption.SKIP);
+  }
+
+  private static Provider<String> systemProperty(ProviderFactory providers, HotpathOption option) {
+    return providers.systemProperty("jvm-hotpath." + option.key());
+  }
+
+  private static void text(
+      ProviderFactory providers, Property<String> property, HotpathOption option) {
+    property.convention(systemProperty(providers, option).orElse(""));
+  }
+
+  private static void flag(
+      ProviderFactory providers, Property<Boolean> property, HotpathOption option) {
+    property.convention(
+        systemProperty(providers, option)
+            .map(Boolean::parseBoolean)
+            .orElse(Boolean.parseBoolean(option.effectivePluginDefault())));
+  }
+
+  private static void number(
+      ProviderFactory providers, Property<Integer> property, HotpathOption option) {
+    property.convention(
+        systemProperty(providers, option)
+            .map(Integer::parseInt)
+            .orElse(Integer.parseInt(option.effectivePluginDefault())));
   }
 
   private File resolveAgentJar(FileCollection classpath) {
@@ -163,7 +250,8 @@ public class JvmHotpathPlugin implements Plugin<Project> {
     return null;
   }
 
-  private String buildAgentArgs(Project project, JvmHotpathExtension extension) {
+  private String buildAgentArgs(
+      Project project, JvmHotpathExtension extension, Path projectGraphPath) {
     StringBuilder args = new StringBuilder();
 
     String packages = buildPackages(project, extension);
@@ -177,6 +265,14 @@ public class JvmHotpathPlugin implements Plugin<Project> {
         args.append(",");
       }
       args.append("exclude=").append(exclude);
+    }
+
+    String exclusions = extension.getExclusions().get();
+    if (!exclusions.isEmpty()) {
+      if (args.length() > 0) {
+        args.append(",");
+      }
+      args.append("exclusions=").append(project.file(exclusions).getAbsolutePath());
     }
 
     int flushInterval = extension.getFlushInterval().get();
@@ -203,6 +299,13 @@ public class JvmHotpathPlugin implements Plugin<Project> {
       args.append("sourcepath=").append(sourcepath);
     }
 
+    if (projectGraphPath != null) {
+      if (args.length() > 0) {
+        args.append(",");
+      }
+      args.append("projectGraph=").append(projectGraphPath);
+    }
+
     if (extension.getVerbose().get()) {
       if (args.length() > 0) {
         args.append(",");
@@ -217,6 +320,20 @@ public class JvmHotpathPlugin implements Plugin<Project> {
       args.append("keepAlive=true");
     }
 
+    if (!extension.getHtml().get()) {
+      if (args.length() > 0) {
+        args.append(",");
+      }
+      args.append("html=false");
+    }
+
+    if (extension.getPort().get() >= 0) {
+      if (args.length() > 0) {
+        args.append(",");
+      }
+      args.append("port=").append(extension.getPort().get());
+    }
+
     if (extension.getAppend().get()) {
       if (args.length() > 0) {
         args.append(",");
@@ -224,7 +341,212 @@ public class JvmHotpathPlugin implements Plugin<Project> {
       args.append("append=true");
     }
 
+    if (extension.getDeltasOnly().get()) {
+      if (args.length() > 0) {
+        args.append(",");
+      }
+      args.append("deltasOnly=true");
+    }
+
     return args.toString();
+  }
+
+  private Path resolveProjectGraphPath(Project project, JvmHotpathExtension extension) {
+    try {
+      File output = resolveOutputFile(project, extension);
+      Path parent = output.toPath().toAbsolutePath().normalize().getParent();
+      return (parent == null ? Path.of(".") : parent).resolve("execution-project-graph.json");
+    } catch (Exception e) {
+      project
+          .getLogger()
+          .warn("Could not resolve JVM Hotpath project graph path: {}", e.getMessage());
+      return null;
+    }
+  }
+
+  /**
+   * Builds the graph-writing action at configuration time so nothing but serializable state and a
+   * lazy {@link Provider} crosses into execution. Holding the {@link Project} itself would resolve
+   * configurations from a task action and make the build configuration-cache incompatible.
+   */
+  private Action<Task> projectGraphWriter(
+      Project project, Path graphPath, List<String> configurationNames) {
+    Configuration configuration = findGraphConfiguration(project, configurationNames);
+    Provider<ResolvedComponentResult> rootComponent =
+        configuration == null
+            ? null
+            : configuration.getIncoming().getResolutionResult().getRootComponent();
+    String fallbackRootId = "project " + project.getPath();
+    String rootDirectoryName = project.getProjectDir().getName();
+    Map<String, String> projectDirectoryNames = new LinkedHashMap<>();
+    for (Project sibling : project.getRootProject().getAllprojects()) {
+      projectDirectoryNames.put(sibling.getPath(), sibling.getProjectDir().getName());
+    }
+    return task ->
+        writeProjectGraph(
+            graphPath,
+            rootComponent,
+            fallbackRootId,
+            rootDirectoryName,
+            projectDirectoryNames,
+            task.getLogger());
+  }
+
+  private static void writeProjectGraph(
+      Path graphPath,
+      Provider<ResolvedComponentResult> rootComponent,
+      String fallbackRootId,
+      String rootDirectoryName,
+      Map<String, String> projectDirectoryNames,
+      Logger logger) {
+    if (graphPath == null) return;
+    try {
+      Files.deleteIfExists(graphPath);
+      Map<String, ProjectGraph.Node> nodes = new LinkedHashMap<>();
+      List<ProjectGraph.Edge> edges = new ArrayList<>();
+      Set<String> edgeKeys = new LinkedHashSet<>();
+      String rootId = fallbackRootId;
+
+      if (rootComponent != null) {
+        ResolvedComponentResult root = rootComponent.get();
+        rootId = root.getId().getDisplayName();
+        walkProjectGraph(
+            root,
+            rootId,
+            rootDirectoryName,
+            projectDirectoryNames,
+            nodes,
+            edges,
+            edgeKeys,
+            new HashSet<>());
+      } else {
+        addProjectNode(nodes, rootId, rootId, rootDirectoryName, "application");
+      }
+
+      new ProjectGraph(rootId, new ArrayList<>(nodes.values()), edges).write(graphPath);
+    } catch (Exception e) {
+      logger.warn("Could not write JVM Hotpath project graph: {}", e.getMessage());
+    }
+  }
+
+  private Configuration findGraphConfiguration(Project project, List<String> names) {
+    for (String name : names) {
+      Configuration configuration = project.getConfigurations().findByName(name);
+      if (configuration != null) return configuration;
+    }
+    return null;
+  }
+
+  private static void walkProjectGraph(
+      ResolvedComponentResult component,
+      String rootId,
+      String rootDirectoryName,
+      Map<String, String> projectDirectoryNames,
+      Map<String, ProjectGraph.Node> nodes,
+      List<ProjectGraph.Edge> edges,
+      Set<String> edgeKeys,
+      Set<String> visited) {
+    String componentId = component.getId().getDisplayName();
+    if (!visited.add(componentId)) return;
+    addProjectNode(
+        nodes,
+        componentId,
+        rootId,
+        rootDirectoryName,
+        componentId.equals(rootId) ? "application" : "dependency");
+
+    for (DependencyResult result : component.getDependencies()) {
+      if (!(result instanceof ResolvedDependencyResult)) continue;
+      ResolvedComponentResult selected = ((ResolvedDependencyResult) result).getSelected();
+      ComponentIdentifier selectedIdentifier = selected.getId();
+      String selectedId = selectedIdentifier.getDisplayName();
+      addProjectNode(
+          nodes,
+          selectedIdentifier,
+          rootId,
+          rootDirectoryName,
+          projectDirectoryNames,
+          "dependency");
+      String edgeKey = componentId + "\n" + selectedId;
+      if (edgeKeys.add(edgeKey)) edges.add(new ProjectGraph.Edge(componentId, selectedId));
+      walkProjectGraph(
+          selected,
+          rootId,
+          rootDirectoryName,
+          projectDirectoryNames,
+          nodes,
+          edges,
+          edgeKeys,
+          visited);
+    }
+  }
+
+  private static void addProjectNode(
+      Map<String, ProjectGraph.Node> nodes,
+      String id,
+      String rootId,
+      String rootDirectoryName,
+      String role) {
+    String label = id;
+    String name = id;
+    if (id.equals(rootId)) {
+      label = rootDirectoryName;
+      name = label;
+    } else if (id.startsWith("project ")) {
+      String path = id.substring("project ".length()).trim();
+      int colon = path.lastIndexOf(':');
+      label = colon >= 0 ? path.substring(colon + 1) : path;
+      if (label.isEmpty()) label = path;
+      name = label;
+    } else if (id.startsWith("module ")) {
+      String coordinates = id.substring("module ".length()).trim();
+      String[] parts = coordinates.split(":");
+      label = parts.length > 1 ? parts[1] : coordinates;
+      name = coordinates;
+    }
+    nodes.putIfAbsent(id, new ProjectGraph.Node(id, label, name, role));
+  }
+
+  private static void addProjectNode(
+      Map<String, ProjectGraph.Node> nodes,
+      ComponentIdentifier identifier,
+      String rootId,
+      String rootDirectoryName,
+      Map<String, String> projectDirectoryNames,
+      String role) {
+    String id = identifier.getDisplayName();
+    String label;
+    String name;
+    if (identifier instanceof ModuleComponentIdentifier) {
+      ModuleComponentIdentifier module = (ModuleComponentIdentifier) identifier;
+      label = module.getModule();
+      name = module.getGroup() + ":" + module.getModule() + ":" + module.getVersion();
+    } else if (identifier instanceof ProjectComponentIdentifier) {
+      ProjectComponentIdentifier dependencyProject = (ProjectComponentIdentifier) identifier;
+      String directoryName = projectDirectoryNames.get(dependencyProject.getProjectPath());
+      label = directoryName == null ? dependencyProject.getProjectName() : directoryName;
+      name = label;
+    } else {
+      label = id;
+      name = id;
+    }
+    if (id.equals(rootId)) {
+      label = rootDirectoryName;
+      name = label;
+    }
+    nodes.putIfAbsent(id, new ProjectGraph.Node(id, label, name, role));
+  }
+
+  private File resolveOutputFile(Project project, JvmHotpathExtension extension) {
+    String configured = extension.getOutput().getOrElse("");
+    if (!configured.isEmpty()) return new File(configured);
+    return project
+        .getLayout()
+        .getBuildDirectory()
+        .dir("site/jvm-hotpath")
+        .get()
+        .file("execution-report.html")
+        .getAsFile();
   }
 
   private String buildPackages(Project project, JvmHotpathExtension extension) {
@@ -254,23 +576,22 @@ public class JvmHotpathPlugin implements Plugin<Project> {
       String buildDirPath = p.getLayout().getBuildDirectory().getAsFile().get().getAbsolutePath();
       p.getPlugins()
           .withType(
-              org.gradle.api.plugins.JavaPlugin.class,
+              JavaPlugin.class,
               javaPlugin -> {
-                org.gradle.api.tasks.SourceSet mainSourceSet =
+                SourceSet mainSourceSet =
                     p.getExtensions()
-                        .findByType(org.gradle.api.plugins.JavaPluginExtension.class)
+                        .findByType(JavaPluginExtension.class)
                         .getSourceSets()
                         .findByName("main");
                 if (mainSourceSet != null) {
                   mainSourceSet
                       .getAllJava()
                       .getSrcDirs()
-                      .forEach(
-                          dir -> {
-                            if (dir.exists() && !dir.getAbsolutePath().startsWith(buildDirPath)) {
-                              sourcePaths.add(dir.getAbsolutePath());
-                            }
-                          });
+                      .forEach(dir -> {
+                        if (dir.exists() && !dir.getAbsolutePath().startsWith(buildDirPath)) {
+                          sourcePaths.add(dir.getAbsolutePath());
+                        }
+                      });
                 }
               });
     }
@@ -383,27 +704,31 @@ public class JvmHotpathPlugin implements Plugin<Project> {
     return "+";
   }
 
-  private void configureTestTasks(Project project, JvmHotpathExtension extension, String agentArg) {
-    project.getTasks().withType(Test.class).configureEach(test -> test.jvmArgs(agentArg));
-  }
-
-  private void configureJavaExecTasks(
-      Project project, JvmHotpathExtension extension, String agentArg) {
+  private void configureTestTasks(Project project, String agentArg, Action<Task> graphWriter) {
     project
         .getTasks()
-        .matching(
-            task -> {
-              String taskName = task.getName().toLowerCase();
-              return "run".equals(taskName)
-                  || "bootrun".equals(taskName)
-                  || "applicationrun".equals(taskName)
-                  || task.getExtensions().findByType(JavaForkOptions.class) != null;
-            })
-        .configureEach(
-            task -> {
-              if (task instanceof JavaForkOptions) {
-                ((JavaForkOptions) task).jvmArgs(agentArg);
-              }
-            });
+        .withType(Test.class)
+        .configureEach(test -> {
+          test.doFirst(graphWriter);
+          test.jvmArgs(agentArg);
+        });
+  }
+
+  private void configureJavaExecTasks(Project project, String agentArg, Action<Task> graphWriter) {
+    project
+        .getTasks()
+        .matching(task -> {
+          String taskName = task.getName().toLowerCase();
+          return "run".equals(taskName)
+              || "bootrun".equals(taskName)
+              || "applicationrun".equals(taskName)
+              || task.getExtensions().findByType(JavaForkOptions.class) != null;
+        })
+        .configureEach(task -> {
+          if (task instanceof JavaForkOptions) {
+            task.doFirst(graphWriter);
+            ((JavaForkOptions) task).jvmArgs(agentArg);
+          }
+        });
   }
 }

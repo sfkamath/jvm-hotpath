@@ -2,7 +2,7 @@ import { defineConfig } from 'vite';
 import path from 'node:path';
 
 export default defineConfig({
-  root: path.resolve(__dirname),
+  root: path.resolve(import.meta.dirname),
   define: {
     'process.env.NODE_ENV': '"production"',
     'process.env': '{}',
@@ -15,10 +15,10 @@ export default defineConfig({
   },
   build: {
     target: 'es2020',
-    outDir: path.resolve(__dirname, 'dist'),
+    outDir: path.resolve(import.meta.dirname, 'dist'),
     emptyOutDir: true,
     lib: {
-      entry: path.resolve(__dirname, 'src/main.ts'),
+      entry: path.resolve(import.meta.dirname, 'src/main.ts'),
       formats: ['iife'],
       name: 'JvmHotpathReport',
       fileName: () => 'report-app.js'
@@ -30,8 +30,7 @@ export default defineConfig({
         assetFileNames: (assetInfo) => {
           if (assetInfo.name === 'style.css') return 'report-style.css';
           return '[name].[ext]';
-        },
-        inlineDynamicImports: true
+        }
       }
     }
   }

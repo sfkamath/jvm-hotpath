@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+    tags:
+      - '*'
   pull_request:
     branches:
       - main
@@ -14,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        java: [11, 17, 21, 23, 24]
+        java: [11, 17, 21, 25, 27]
 
     steps:
       - uses: actions/checkout@v4
@@ -35,36 +37,28 @@ jobs:
 
       - name: Install Playwright Browsers
         if: matrix.java >= 17
-        run: npx playwright install --with-deps chromium
+        run: corepack pnpm dlx playwright@1.66.1 install --with-deps chromium
         working-directory: agent/report-ui
 
-      - name: Build with Maven
-        run: |
-          if [ "${{ matrix.java }}" = "21" ]; then
-            mvn clean install -ntp -Pquality
-          else
-            mvn clean install -ntp
-          fi
-
-      - name: Install agent to local Maven repo
-        if: matrix.java == 21
-        run: mvn install -pl agent -am -Drevision=0.0.0-test -DskipTests -ntp
-
       - name: Setup Gradle
-        if: matrix.java == 21
+        if: matrix.java >= 17
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: wrapper
 
-      - name: Compile Gradle plugin
-        if: matrix.java == 21
-        run: cd gradle-plugin && ../gradlew classes --no-daemon -PpluginVersion=0.0.0-test
+      - name: Run Hotpath test matrix
+        run: >-
+          ./mvnw --batch-mode --no-transfer-progress -f test-matrix/pom.xml test
+          -Dmatrix.quality=${{ matrix.java == 21 }}
+          -Dmatrix.gradle=${{ matrix.java >= 17 }}
 
+  # The release environment's required reviewer approves each publish job before it starts.
   publish:
     name: Publish to Maven Central
     needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
 
@@ -96,25 +90,40 @@ jobs:
 
       - name: Bump version and push tag
         id: tag_version
+        if: github.ref == 'refs/heads/main'
         uses: mathieudutour/github-tag-action@v6.2
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           tag_prefix: ''
 
+      - name: Resolve release version
+        id: release_version
+        env:
+          GENERATED_TAG: ${{ steps.tag_version.outputs.new_tag }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version="$GENERATED_TAG"
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - name: Deploy to Maven Central
         run: |
-          mvn deploy -ntp -Drevision=${{ steps.tag_version.outputs.new_tag }} -Possrh -P!it -DskipTests -Dgpg.passphrase=${{ secrets.GPG_PASSPHRASE }}
+          mvn deploy -ntp -Drevision=${{ steps.release_version.outputs.version }} -Possrh -P!it -DskipTests -Dgpg.passphrase=${{ secrets.GPG_PASSPHRASE }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     outputs:
-      version: ${{ steps.tag_version.outputs.new_tag }}
+      version: ${{ steps.release_version.outputs.version }}
 
   publish-gradle-plugin:
     name: Publish to Gradle Plugin Portal
     needs: publish
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
+    environment: release
 
     steps:
       - uses: actions/checkout@v4

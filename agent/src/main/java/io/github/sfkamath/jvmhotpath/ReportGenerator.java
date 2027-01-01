@@ -1,645 +1,812 @@
 package io.github.sfkamath.jvmhotpath;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import java.io.File;
+import static io.github.sfkamath.jvmhotpath.ReportAppendStore.acquireReportLock;
+import static io.github.sfkamath.jvmhotpath.ReportAppendStore.lockTimeoutMillis;
+import static io.github.sfkamath.jvmhotpath.ReportJson.readSnapshot;
+import static io.github.sfkamath.jvmhotpath.ReportOutput.atomicWrite;
+import static io.github.sfkamath.jvmhotpath.ReportOutput.renderReport;
+
+import io.github.sfkamath.jvmhotpath.report.DeltaPayload;
+import io.github.sfkamath.jvmhotpath.report.FileData;
+import io.github.sfkamath.jvmhotpath.report.MeasurementData;
+import io.github.sfkamath.jvmhotpath.report.ReportPayload;
+import io.github.sfkamath.jvmhotpath.server.HotpathServer;
 import java.io.IOException;
-import java.io.InputStream;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
-import java.util.Enumeration;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
-import java.util.stream.Stream;
-import java.util.zip.CRC32;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
+import java.util.stream.Collectors;
 
-/** Generates HTML report showing execution counts per line using a Vue.js template. */
+/**
+ * Publishes cumulative report snapshots and sequenced deltas.
+ *
+ * <p>Append-mode publication is serialized by an inter-process lock and folds replaceable per-run
+ * contributions only after their measurement and source contracts are compatible.
+ *
+ * <p>Delta invariant: a sequence is published once its record is wholly in the journal, and its
+ * payload never changes after that. No snapshot or contribution advertises a sequence before then.
+ * A failure before the append retries the same sequence with everything since the last published
+ * one; a failure after it leaves the sequence published, and the next flush carries on from there.
+ * In append mode the contribution is staged before the append and committed after it, so another
+ * writer can finish the commit if this one cannot. A writer that cannot get the lock leaves its
+ * contribution in a separate deferred file; the next lock holder journals its delta for it, and the
+ * writer resumes from that sequence.
+ */
 public final class ReportGenerator {
 
-  private static final Logger logger = Logger.getLogger(ReportGenerator.class.getName());
-  private static final ObjectMapper mapper = new ObjectMapper();
-  private static final AtomicBoolean reportLocationLogged = new AtomicBoolean(false);
+  private static final Logger LOGGER = Logger.getLogger(ReportGenerator.class.getName());
+  private static final String RUN_ID = UUID.randomUUID().toString();
+  private static final int MEASUREMENT_SCHEMA_VERSION = 2;
+  private static final String STATE_LIVE = "LIVE";
+  private static final String STATE_FINAL = "FINAL";
+
+  /** A deltas-only JVM's first journal record: sequence 0, no counts. */
+  private static final String STATE_START = "START";
+
+  /** A deltas-only output's base snapshot: the inventory, every count zero. */
+  private static final String STATE_BASE = "BASE";
+
+  /** Serializes report generation without exposing the class monitor to instrumented code. */
+  private static final Object REPORT_LOCK = new Object();
+
+  /** Publication state per HTML output, guarded by {@link #REPORT_LOCK}. */
+  private static final Map<String, Publication> PUBLICATIONS = new HashMap<>();
+
+  /** What this JVM has published to one report output. */
+  private static final class Publication {
+    /** This JVM's contribution as of the last journalled delta; counts-only, no contents. */
+    ReportPayload source;
+
+    /** Sequence of the last journalled delta. */
+    long sequence;
+
+    /** Whether another writer may have journalled for this run, via a deferred contribution. */
+    boolean deferred;
+
+    /** Source keys embedded in the HTML, or null before this JVM has rendered it. */
+    Set<String> renderedFileKeys;
+
+    /** Whether this JVM has checked the deltas-only base and journalled its START. */
+    boolean started;
+  }
+
+  /** Immutable configuration; each flush reads one coherent snapshot. */
+  private static final AtomicReference<Settings> SETTINGS =
+      new AtomicReference<>(Settings.defaults());
+
+  /** Measurement configuration snapshot. Lists are unmodifiable; replaces five loose volatiles. */
+  private static final class Settings {
+    final boolean append;
+    final boolean html;
+    final boolean deltasOnly;
+    final List<String> includedPackages; // dotted, sorted (compatibility contract)
+    final List<String> excludedPackages; // dotted, declaration order (compatibility contract)
+    final String inventoryFingerprint;
+    final ProjectGraph projectGraph;
+
+    private Settings(
+        boolean append,
+        boolean html,
+        boolean deltasOnly,
+        List<String> includedPackages,
+        List<String> excludedPackages,
+        String inventoryFingerprint,
+        ProjectGraph projectGraph) {
+      this.append = append;
+      this.html = html;
+      this.deltasOnly = deltasOnly;
+      this.includedPackages = includedPackages;
+      this.excludedPackages = excludedPackages;
+      this.inventoryFingerprint = inventoryFingerprint;
+      this.projectGraph = projectGraph;
+    }
+
+    static Settings defaults() {
+      return new Settings(false, true, false, List.of(), List.of(), "", null);
+    }
+
+    Settings withMeasurement(
+        boolean newAppend, List<String> includes, List<String> excludes, String fingerprint) {
+      return new Settings(
+          newAppend, html, deltasOnly, includes, excludes, fingerprint, projectGraph);
+    }
+
+    Settings withExcludedPackages(List<String> excludes) {
+      return new Settings(
+          append, html, deltasOnly, includedPackages, excludes, inventoryFingerprint, projectGraph);
+    }
+
+    Settings withAppend(boolean enabled) {
+      return new Settings(
+          enabled,
+          html,
+          deltasOnly,
+          includedPackages,
+          excludedPackages,
+          inventoryFingerprint,
+          projectGraph);
+    }
+
+    Settings withHtml(boolean enabled) {
+      return new Settings(
+          append,
+          enabled,
+          deltasOnly,
+          includedPackages,
+          excludedPackages,
+          inventoryFingerprint,
+          projectGraph);
+    }
+
+    Settings withDeltasOnly(boolean enabled) {
+      return new Settings(
+          append,
+          html,
+          enabled,
+          includedPackages,
+          excludedPackages,
+          inventoryFingerprint,
+          projectGraph);
+    }
+
+    Settings withProjectGraph(ProjectGraph graph) {
+      return new Settings(
+          append,
+          html,
+          deltasOnly,
+          includedPackages,
+          excludedPackages,
+          inventoryFingerprint,
+          graph);
+    }
+  }
+
+  /** Loads the build-tool dependency graph that should accompany generated reports. */
+  public static void setProjectGraphPath(String graphPath) {
+    ProjectGraph graph = null;
+    if (graphPath != null && !graphPath.isBlank()) {
+      try {
+        graph = ProjectGraph.read(Path.of(graphPath));
+      } catch (Exception e) {
+        LOGGER.log(Level.WARNING, "Could not read project graph: " + graphPath, e);
+      }
+    }
+    ProjectGraph resolved = graph;
+    SETTINGS.updateAndGet(s -> s.withProjectGraph(resolved));
+  }
+
+  /**
+   * Chooses whether flushes render the HTML page. When off, the JSON, JSONP and delta files are
+   * still written and the run contributions keep their source, so the page can be rendered after
+   * the run by {@link #renderFromRuns(String)}.
+   */
+  public static void setHtmlReport(boolean enabled) {
+    SETTINGS.updateAndGet(s -> s.withHtml(enabled));
+  }
+
+  /**
+   * Chooses deltas-only publication: the output's zero-count base snapshot is written once and
+   * every flush only appends this JVM's delta, so parallel JVMs never merge or rewrite shared
+   * files.
+   */
+  public static void setDeltasOnly(boolean enabled) {
+    SETTINGS.updateAndGet(s -> s.withDeltasOnly(enabled));
+  }
+
+  /**
+   * Switches append mode alone, keeping every other measurement setting the agent configured;
+   * {@link #setMeasurementSettings} replaces them all.
+   */
+  public static void setAppend(boolean enabled) {
+    SETTINGS.updateAndGet(s -> s.withAppend(enabled));
+  }
+
+  /** Sets the package prefixes to advertise in the report; called by the agent at startup. */
+  public static void setExcludedPackages(List<String> packages) {
+    List<String> excludes = normalizeExcludes(packages);
+    SETTINGS.updateAndGet(s -> s.withExcludedPackages(excludes));
+  }
+
+  /** Sets the append mode and the inputs that decide whether two runs may be folded together. */
+  public static void setMeasurementSettings(
+      boolean append, List<String> includes, List<String> excludes, String inventoryClassPath) {
+    List<String> normalizedIncludes = normalizeIncludes(includes);
+    List<String> normalizedExcludes = normalizeExcludes(excludes);
+    String fingerprint =
+        ReportSourceCollector.calculateChecksum(
+            inventoryClassPath == null ? "" : inventoryClassPath);
+    SETTINGS.updateAndGet(
+        s -> s.withMeasurement(append, normalizedIncludes, normalizedExcludes, fingerprint));
+  }
+
+  private static List<String> normalizeExcludes(List<String> packages) {
+    if (packages == null) {
+      return List.of();
+    }
+    return packages.stream()
+        .filter(p -> p != null && !p.isBlank())
+        .map(p -> p.trim().replace('/', '.'))
+        .collect(Collectors.toUnmodifiableList());
+  }
+
+  private static List<String> normalizeIncludes(List<String> packages) {
+    if (packages == null) {
+      return List.of();
+    }
+    return packages.stream()
+        .filter(p -> p != null && !p.isBlank())
+        .map(p -> p.trim().replace('/', '.'))
+        .sorted()
+        .collect(Collectors.toUnmodifiableList());
+  }
+
+  private static MeasurementData measurementData(Settings s) {
+    return new MeasurementData(
+        MEASUREMENT_SCHEMA_VERSION,
+        RUN_ID,
+        s.includedPackages,
+        s.excludedPackages,
+        s.inventoryFingerprint);
+  }
 
   /** Generates the report from current memory state. */
   public static void generateHtmlReport(String outputPath, String sourcePath, boolean verbose)
       throws IOException {
+    generateHtmlReport(outputPath, sourcePath, verbose, false, false);
+  }
+
+  /** Generates the report, serializing append-mode aggregation through an inter-process lock. */
+  public static void generateHtmlReport(
+      String outputPath, String sourcePath, boolean verbose, boolean forceOverwrite)
+      throws IOException {
+    generateHtmlReport(outputPath, sourcePath, verbose, forceOverwrite, false);
+  }
+
+  /**
+   * Generates a report at either the live, concurrently changing boundary or the final quiescent
+   * boundary used during JVM shutdown.
+   *
+   * @param outputPath requested HTML report path
+   * @param sourcePath source roots used to resolve displayed files
+   * @param verbose whether report generation should emit diagnostic details
+   * @param forceOverwrite whether an existing non-append report may be replaced
+   * @param finalSnapshot whether instrumentation has stopped and the snapshot is authoritative
+   * @throws IOException when report data cannot be aggregated or written
+   */
+  public static void generateHtmlReport(
+      String outputPath,
+      String sourcePath,
+      boolean verbose,
+      boolean forceOverwrite,
+      boolean finalSnapshot)
+      throws IOException {
+    synchronized (REPORT_LOCK) {
+      Settings s = SETTINGS.get(); // one coherent configuration for the entire flush
+      ReportPaths paths = ReportPaths.resolve(outputPath);
+      Files.createDirectories(paths.outputDir);
+      if (s.deltasOnly) {
+        publishDeltasOnly(paths, sourcePath, verbose, finalSnapshot, s);
+        return;
+      }
+      if (!s.append) {
+        publishSnapshot(paths, sourcePath, verbose, forceOverwrite, finalSnapshot, s);
+        return;
+      }
+      publishAppend(paths, sourcePath, verbose, forceOverwrite, finalSnapshot, s);
+    }
+  }
+
+  /**
+   * Append-mode publication under the inter-process lock. Try-with-resources guarantees the channel
+   * closes even if lock acquisition or release throws.
+   */
+  private static void publishAppend(
+      ReportPaths paths,
+      String sourcePath,
+      boolean verbose,
+      boolean forceOverwrite,
+      boolean finalSnapshot,
+      Settings s)
+      throws IOException {
+    try (FileChannel lockChannel =
+        FileChannel.open(paths.lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+      FileLock reportLock = acquireReportLock(lockChannel);
+      if (reportLock == null) {
+        // The OS releases the lock when its owner exits, so only a live but stalled writer
+        // reaches here. Publishing the merged report needs the lock; recording this JVM's own
+        // contribution does not, because each run writes its own file atomically under its own
+        // name. The contribution is banked and publication is left to whichever writer next
+        // takes the lock — the numbers survive the stall, only their publication waits.
+        writeContribution(paths, collectData(sourcePath, verbose), finalSnapshot, s);
+        LOGGER.log(
+            Level.WARNING,
+            "Report lock held for longer than {0}ms; recorded this run''s contribution and left"
+                + " publication to the next writer that acquires it.",
+            lockTimeoutMillis());
+        return;
+      }
+      try {
+        publishSnapshot(paths, sourcePath, verbose, forceOverwrite, finalSnapshot, s);
+      } finally {
+        reportLock.release();
+      }
+    }
+  }
+
+  /** Builds, writes, and publishes one snapshot; callers hold {@link #REPORT_LOCK}. */
+  private static void publishSnapshot(
+      ReportPaths paths,
+      String sourcePath,
+      boolean verbose,
+      boolean forceOverwrite,
+      boolean finalSnapshot,
+      Settings s)
+      throws IOException {
     List<FileData> data = collectData(sourcePath, verbose);
-    ReportPayload payload = new ReportPayload(System.currentTimeMillis(), data);
-    String jsonData = mapper.writeValueAsString(payload);
+    long generatedAt = System.currentTimeMillis();
+    String snapshotState = finalSnapshot ? STATE_FINAL : STATE_LIVE;
+    MeasurementData measurements = measurementData(s);
 
-    ReportPaths paths = resolveReportPaths(outputPath);
+    // The delta source is this JVM's own pre-aggregation contribution, kept counts-only: the
+    // delta stream carries count increments, never file contents, so retaining contents here
+    // would pin every source file in memory for the JVM's lifetime.
+    Publication publication =
+        PUBLICATIONS.computeIfAbsent(
+            paths.htmlPath.toAbsolutePath().toString(), key -> new Publication());
+    ReportAppendStore store = s.append ? new ReportAppendStore(measurements, s.projectGraph) : null;
+    // Journalled but not yet sent to viewers.
+    List<String> unsent = new ArrayList<>();
+    if (store != null) {
+      unsent.addAll(store.recover(paths));
+      if (publication.deferred) {
+        resumeFromCommitted(publication, paths);
+      }
+    }
+    ReportPayload deltaSource =
+        new ReportPayload(
+            generatedAt,
+            countsOnly(data),
+            s.excludedPackages,
+            measurements,
+            snapshotState,
+            null,
+            null,
+            s.projectGraph);
+    DeltaPayload delta =
+        ReportDeltaBuilder.buildDelta(publication.source, deltaSource, publication.sequence + 1L);
 
-    // 1. Save pure JSON
-    Files.createDirectories(paths.outputDir);
-    Files.writeString(paths.jsonPath, jsonData);
+    // The snapshot advertises the exact sequence it contains so a viewer that receives that
+    // delta skips it. A flush with nothing to say emits no delta and keeps the old watermark.
+    long watermark = delta.hasChanges() ? delta.sequence : publication.sequence;
+    ReportPayload localPayload =
+        new ReportPayload(
+            generatedAt,
+            data,
+            s.excludedPackages,
+            measurements,
+            snapshotState,
+            Map.of(RUN_ID, watermark),
+            null,
+            s.projectGraph,
+            null,
+            ExecutionCountStore.getClassLoads());
+    // A journalled delta is broadcast even if what follows fails: no later flush would resend it.
+    // Broadcasting afterwards lets a viewer that has to resynchronise find the new snapshot.
+    try {
+      // Merging first means an incompatible contribution fails the flush before this run writes.
+      ReportPayload fullPayload = localPayload;
+      if (store != null) {
+        fullPayload = store.mergeWithOtherRuns(paths, localPayload);
+        store.stage(paths, localPayload);
+      }
 
-    // 2. Save JSONP (for serverless live updates)
-    String jsonpContent = "window.loadExecutionData && window.loadExecutionData(" + jsonData + ");";
-    Files.writeString(paths.jsonpPath, jsonpContent);
+      // The journal record goes out before anything that advertises its sequence.
+      String deltaJson = journalDelta(paths, delta, s.append, publication.source == null);
+      publication.source = deltaSource;
+      publication.sequence = watermark;
+      if (deltaJson != null) {
+        unsent.add(deltaJson);
+      }
 
-    // 3. Render HTML (embedded data for initial load)
-    renderReport(payload, paths);
+      if (store != null) {
+        store.commit(paths);
+      }
+      renderAndWriteSnapshot(
+          paths, fullPayload, publication, s.html, forceOverwrite || finalSnapshot);
+    } finally {
+      unsent.forEach(ReportGenerator::broadcast);
+    }
+  }
+
+  /**
+   * Deltas-only publication. The first flush of each JVM makes sure the output's base snapshot
+   * exists, a zero-count inventory written by whichever JVM gets there first and shared only by
+   * JVMs whose sources hash alike, then journals this JVM's {@code START}. Later flushes append a
+   * {@code LIVE} delta when a count rose, and the shutdown flush always appends one {@code FINAL}.
+   * The base plus every journalled delta is the whole measurement; a runId with a START but no
+   * FINAL is a JVM that never shut down. The report lock is held only for the base check and the
+   * appends.
+   */
+  private static void publishDeltasOnly(
+      ReportPaths paths, String sourcePath, boolean verbose, boolean finalSnapshot, Settings s)
+      throws IOException {
+    Publication publication =
+        PUBLICATIONS.computeIfAbsent(
+            paths.htmlPath.toAbsolutePath().toString(), key -> new Publication());
+    MeasurementData measurements = measurementData(s);
+    ReportPayload current =
+        new ReportPayload(
+            System.currentTimeMillis(),
+            countsOnly(collectData(sourcePath, verbose)),
+            s.excludedPackages,
+            measurements,
+            STATE_LIVE,
+            null,
+            null,
+            s.projectGraph);
+    List<String> records = new ArrayList<>(2);
+    if (!publication.started) {
+      records.add(
+          ReportJson.encodeDelta(
+              new DeltaPayload(
+                  2,
+                  measurements.runId,
+                  0L,
+                  current.generatedAt,
+                  false,
+                  measurements,
+                  List.of(),
+                  STATE_START)));
+    }
+    DeltaPayload delta =
+        ReportDeltaBuilder.buildDelta(
+            publication.source,
+            current,
+            publication.sequence + 1L,
+            finalSnapshot ? STATE_FINAL : STATE_LIVE);
+    boolean journalDelta = finalSnapshot || delta.hasChanges();
+    if (journalDelta) {
+      records.add(ReportJson.encodeDelta(delta));
+    }
+    if (records.isEmpty()) {
+      return;
+    }
+    try (FileChannel lockChannel =
+        FileChannel.open(paths.lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+      FileLock reportLock = acquireReportLock(lockChannel);
+      if (reportLock == null) {
+        throw new IOException("Report lock held for longer than " + lockTimeoutMillis() + "ms");
+      }
+      try {
+        if (!publication.started) {
+          ensureBase(paths, current, s);
+        }
+        for (String record : records) {
+          ReportOutput.appendRecord(paths.jsonlPath, record);
+        }
+      } finally {
+        reportLock.release();
+      }
+    }
+    publication.started = true;
+    publication.source = current;
+    if (journalDelta) {
+      publication.sequence = delta.sequence;
+    }
+    records.forEach(ReportGenerator::broadcast);
+  }
+
+  /**
+   * Writes the zero-count base snapshot unless another JVM has; then checks it measures alike and
+   * was built from the same sources. A mismatch fails the flush and leaves the base as it is.
+   */
+  private static void ensureBase(ReportPaths paths, ReportPayload current, Settings s)
+      throws IOException {
+    String fingerprint = sourceFingerprint(current.files);
+    if (Files.exists(paths.jsonPath)) {
+      ReportPayload base = readSnapshot(paths.jsonPath);
+      if (!new ReportAppendStore(current.measurements, s.projectGraph)
+          .isCompatible(base.measurements)) {
+        throw new IOException("Base snapshot was measured differently: " + paths.jsonPath);
+      }
+      if (!fingerprint.equals(base.sourceFingerprint)) {
+        throw new IOException(
+            "Source fingerprint mismatch for base "
+                + paths.jsonPath
+                + ": base "
+                + base.sourceFingerprint
+                + ", this JVM "
+                + fingerprint);
+      }
+      return;
+    }
+    List<FileData> inventory = new ArrayList<>(current.files.size());
+    for (FileData file : current.files) {
+      FileData zero =
+          new FileData(file.getPath(), Map.of(), null, file.getProject(), file.getChecksum());
+      zero.setInstrumentedLines(file.getInstrumentedLines());
+      zero.setInstrumentedLineNumbers(file.getInstrumentedLineNumbers());
+      zero.setUnmeasuredLineNumbers(file.getUnmeasuredLineNumbers());
+      zero.setUnmeasuredReason(file.getUnmeasuredReason());
+      zero.setClassAccess(file.getClassAccess());
+      zero.setCoveredLines(0);
+      zero.setCoveragePct(0.0);
+      inventory.add(zero);
+    }
+    atomicWrite(
+        paths.jsonPath,
+        ReportJson.encodeSnapshot(
+            new ReportPayload(
+                current.generatedAt,
+                inventory,
+                current.excludedPackages,
+                current.measurements,
+                STATE_BASE,
+                null,
+                null,
+                current.projectGraph,
+                fingerprint,
+                null)));
+  }
+
+  /** SHA-256 over the sorted {@code project|path|checksum} of every file, as lowercase hex. */
+  private static String sourceFingerprint(List<FileData> files) {
+    MessageDigest digest;
+    try {
+      digest = MessageDigest.getInstance("SHA-256");
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException("SHA-256 is a required JDK algorithm", e);
+    }
+    files.stream()
+        .map(file -> file.getProject() + "|" + file.getPath() + "|" + file.getChecksum())
+        .sorted()
+        .forEach(entry -> digest.update((entry + "\n").getBytes(StandardCharsets.UTF_8)));
+    StringBuilder hex = new StringBuilder(64);
+    for (byte b : digest.digest()) {
+      hex.append(String.format("%02x", b));
+    }
+    return hex.toString();
+  }
+
+  /** Adopts what was journalled for this run while it was deferring, as the next delta's base. */
+  private static void resumeFromCommitted(Publication publication, ReportPaths paths)
+      throws IOException {
+    Optional<ReportPayload> committed = ReportAppendStore.committed(paths, RUN_ID);
+    if (committed.isPresent()) {
+      ReportPayload own = committed.orElseThrow();
+      publication.source =
+          new ReportPayload(
+              own.generatedAt,
+              countsOnly(own.files),
+              own.excludedPackages,
+              own.measurements,
+              own.snapshotState,
+              null,
+              null,
+              own.projectGraph);
+      publication.sequence = ReportAppendStore.watermark(own, RUN_ID);
+    }
+    publication.deferred = false;
+  }
+
+  private static void renderAndWriteSnapshot(
+      ReportPaths paths,
+      ReportPayload fullPayload,
+      Publication publication,
+      boolean htmlEnabled,
+      boolean forceRender)
+      throws IOException {
+    // Re-render when the source set grows so newly loaded classes appear in the live viewer.
+    // Count changes stay in the lightweight JSON/JSONP files; the final snapshot refreshes HTML.
+    Set<String> currentFileKeys =
+        fullPayload.files.stream()
+            .map(file -> SourceIdentity.reportKey(file.getProject(), file.getPath()))
+            .collect(Collectors.toSet());
+    boolean rendered =
+        htmlEnabled
+            && (forceRender
+                || publication.renderedFileKeys == null
+                || !publication.renderedFileKeys.containsAll(currentFileKeys)
+                || !Files.exists(paths.htmlPath));
+    if (rendered) {
+      renderReport(fullPayload, paths);
+      publication.renderedFileKeys = currentFileKeys;
+    }
+
+    writeCountsArtifacts(paths, fullPayload, rendered);
+  }
+
+  /**
+   * Writes the lightweight counts-only JSON and JSONP artifacts, derived solely from the payload.
+   */
+  private static void writeCountsArtifacts(
+      ReportPaths paths, ReportPayload fullPayload, boolean rendered) throws IOException {
+    ReportPayload countsPayload =
+        new ReportPayload(
+            fullPayload.generatedAt,
+            countsOnly(fullPayload.files),
+            fullPayload.excludedPackages,
+            fullPayload.measurements,
+            fullPayload.snapshotState,
+            fullPayload.deltaWatermarks,
+            fullPayload.unreconciled,
+            fullPayload.projectGraph,
+            null,
+            fullPayload.classLoads);
+    String countsJson = ReportJson.encodeSnapshot(countsPayload);
+    atomicWrite(paths.jsonPath, countsJson);
+    atomicWrite(
+        paths.jsonpPath,
+        "window.loadExecutionData && window.loadExecutionData(" + countsJson + ");");
+    if (rendered) {
+      ReportOutput.logSizes(paths);
+    }
+  }
+
+  /** Copies file data without source contents, preserving counts and coverage metadata. */
+  private static List<FileData> countsOnly(List<FileData> files) {
+    List<FileData> stripped = new ArrayList<>(files.size());
+    for (FileData fd : files) {
+      FileData copy =
+          new FileData(fd.getPath(), fd.getCounts(), null, fd.getProject(), fd.getChecksum());
+      copy.setInstrumentedLines(fd.getInstrumentedLines());
+      copy.setInstrumentedLineNumbers(fd.getInstrumentedLineNumbers());
+      copy.setUnmeasuredLineNumbers(fd.getUnmeasuredLineNumbers());
+      copy.setUnmeasuredReason(fd.getUnmeasuredReason());
+      copy.setClassAccess(fd.getClassAccess());
+      copy.setCoveredLines(fd.getCoveredLines());
+      copy.setCoveragePct(fd.getCoveragePct());
+      stripped.add(copy);
+    }
+    return stripped;
+  }
+
+  /**
+   * Appends this flush's delta to the journal. Append mode uses this JVM's replaceable contribution
+   * rather than the merged report, preventing duplicate cross-process emissions; a fresh non-append
+   * run clears earlier deltas so prior sequence numbers are not replayed.
+   *
+   * @return the journalled record, or null when there was nothing to publish
+   */
+  private static String journalDelta(
+      ReportPaths paths, DeltaPayload deltaPayload, boolean append, boolean firstFlush)
+      throws IOException {
+    if (!append && firstFlush) {
+      Files.write(paths.jsonlPath, new byte[0]);
+    }
+    if (!deltaPayload.hasChanges()) {
+      return null;
+    }
+    String deltaJson = ReportJson.encodeDelta(deltaPayload);
+    ReportOutput.appendRecord(paths.jsonlPath, deltaJson);
+    return deltaJson;
+  }
+
+  private static void broadcast(String deltaJson) {
+    try {
+      HotpathServer.broadcastEvent(deltaJson);
+    } catch (RuntimeException | LinkageError e) {
+      LOGGER.log(Level.FINE, "Could not broadcast live report delta", e);
+    }
+  }
+
+  /**
+   * Records this JVM's replaceable contribution without the report lock, for the next lock holder
+   * to publish. It carries no watermark, since its counts are not journalled yet. Contents are kept
+   * here: another process may render the merged HTML from this file.
+   */
+  private static void writeContribution(
+      ReportPaths paths, List<FileData> data, boolean finalSnapshot, Settings s)
+      throws IOException {
+    Files.createDirectories(paths.runDirectory);
+    ReportPayload contribution =
+        new ReportPayload(
+            System.currentTimeMillis(),
+            data,
+            s.excludedPackages,
+            measurementData(s),
+            finalSnapshot ? STATE_FINAL : STATE_LIVE,
+            null,
+            null,
+            s.projectGraph,
+            null,
+            ExecutionCountStore.getClassLoads());
+    atomicWrite(
+        ReportAppendStore.deferredPath(paths, RUN_ID), ReportJson.encodeSnapshot(contribution));
+    PUBLICATIONS.computeIfAbsent(
+                paths.htmlPath.toAbsolutePath().toString(), key -> new Publication())
+            .deferred =
+        true;
   }
 
   /** Regenerates the report from a saved JSON data file. */
   public static void regenerateReport(String jsonPath, String outputPath) throws IOException {
-    ReportPayload payload = readPayload(jsonPath);
-    renderReport(payload, resolveReportPaths(outputPath));
+    synchronized (REPORT_LOCK) {
+      renderReport(readSnapshot(Path.of(jsonPath)), ReportPaths.resolve(outputPath));
+    }
   }
 
-  /** Loads an existing report JSON and seeds the ExecutionCountStore. */
+  /**
+   * Renders the HTML page of an append-mode report from its saved run contributions, which keep the
+   * source the counts-only JSON drops. For a run made with {@code html=false}.
+   *
+   * @param outputPath the report's HTML path, whose sibling run directory holds the contributions
+   * @throws IOException when no run is saved, the runs are incompatible, the report lock cannot be
+   *     taken, or the page cannot be written
+   */
+  public static void renderFromRuns(String outputPath) throws IOException {
+    synchronized (REPORT_LOCK) {
+      ReportPaths paths = ReportPaths.resolve(outputPath);
+      try (FileChannel lockChannel =
+          FileChannel.open(paths.lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+        FileLock reportLock = acquireReportLock(lockChannel);
+        if (reportLock == null) {
+          throw new IOException("Report lock held for longer than " + lockTimeoutMillis() + "ms");
+        }
+        try {
+          renderReport(ReportAppendStore.mergeSavedRuns(paths), paths);
+        } finally {
+          reportLock.release();
+        }
+      }
+    }
+  }
+
+  /** Validates an existing append target; aggregation happens under the report lock at flush. */
   public static void rehydrate(String jsonPath, String sourcePath) {
     try {
-      Path path = Path.of(jsonPath);
-      if (!Files.exists(path)) {
-        return;
-      }
-      ReportPayload payload = readPayload(jsonPath);
-      List<SourceRoot> roots = parseSourceRoots(sourcePath);
-      if (payload.files != null) {
-        for (FileData file : payload.files) {
-          String className = file.getPath().replace('/', '.').replace(".java", "");
-
-          String currentChecksum = computeCurrentChecksum(roots, file.getPath());
-          if (currentChecksum != null && !currentChecksum.equals(file.getChecksum())) {
-            logger.warning(
-                "[APPEND] Source drift detected for "
-                    + className
-                    + ". Java file has changed since last run; previous counts for this file will be ignored.");
-            continue;
-          }
-
-          ExecutionCountStore.seedCounts(className, file.getChecksum(), file.getCounts());
-        }
-      }
-    } catch (Exception e) {
-      logger.log(Level.WARNING, "Failed to rehydrate existing report: " + e.getMessage());
+      rehydrate(Path.of(jsonPath));
+    } catch (RuntimeException e) {
+      LOGGER.log(Level.WARNING, "Failed to validate existing append report: " + jsonPath, e);
     }
   }
 
-  private static String computeCurrentChecksum(List<SourceRoot> roots, String relativePath) {
-    if (relativePath == null || relativePath.isEmpty()) {
-      return null;
-    }
-    for (SourceRoot root : roots) {
-      try {
-        Optional<String> content =
-            root.isArchive()
-                ? findInArchive(root.path(), relativePath)
-                : findInDirectory(root.path(), relativePath);
-        if (content.isPresent()) {
-          return calculateChecksum(content.orElseThrow());
-        }
-      } catch (IOException ignored) {
+  static void rehydrate(Path jsonPath) {
+    try {
+      if (!Files.exists(jsonPath)) {
+        return;
       }
+      ReportPayload payload = readSnapshot(jsonPath);
+      Settings s = SETTINGS.get();
+      if (!new ReportAppendStore(measurementData(s), s.projectGraph)
+          .isCompatible(payload.measurements)) {
+        LOGGER.warning("[APPEND] Existing report uses incompatible measurement settings; ignored");
+      }
+    } catch (Exception e) {
+      LOGGER.log(Level.WARNING, "Failed to validate existing append report: " + jsonPath, e);
     }
-    return null;
   }
 
   static List<FileData> collectData(String sourcePath, boolean verbose) throws IOException {
-    Map<String, Map<Integer, Long>> allCounters = ExecutionCountStore.getAllCountersSnapshot();
-    List<SourceRoot> roots = parseSourceRoots(sourcePath);
-    Map<String, FileData> fileDataMap = new HashMap<>();
-
-    // 1. Initialize with all source files from roots (0 counts)
-    for (SourceRoot root : roots) {
-      try {
-        if (root.isArchive()) {
-          collectArchiveSources(root, fileDataMap);
-        } else {
-          collectDirectorySources(root, fileDataMap);
-        }
-      } catch (IOException ignored) {
-        // Skip broken roots and continue checking the remaining ones.
-      }
-    }
-
-    // Record checksums for current source state so rehydration can detect drift
-    fileDataMap
-        .values()
-        .forEach(
-            data -> {
-              String className = data.getPath().replace('/', '.').replace(".java", "");
-              ExecutionCountStore.recordChecksum(className, data.getChecksum());
-            });
-
-    // 2. Merge execution counts
-    if (!allCounters.isEmpty()) {
-      Map<String, Map<Integer, Long>> groupedCounters = new HashMap<>();
-      for (Map.Entry<String, Map<Integer, Long>> classEntry : allCounters.entrySet()) {
-        String className = classEntry.getKey();
-        String topLevelClass =
-            className.contains("$") ? className.substring(0, className.indexOf('$')) : className;
-
-        Map<Integer, Long> targetMap =
-            groupedCounters.computeIfAbsent(topLevelClass, k -> new HashMap<>());
-        for (Map.Entry<Integer, Long> lineEntry : classEntry.getValue().entrySet()) {
-          targetMap.merge(lineEntry.getKey(), lineEntry.getValue(), Long::sum);
-        }
-      }
-
-      for (Map.Entry<String, Map<Integer, Long>> entry : groupedCounters.entrySet()) {
-        String className = entry.getKey();
-        Map<Integer, Long> counts = entry.getValue();
-        String relativePath = className.replace('.', '/') + ".java";
-
-        // Try to find existing FileData or create new if not found in disk scan
-        SourceFile sourceFile = findSourceContent(roots, className, relativePath);
-        String project = sourceFile.project();
-        String key = project + "::" + relativePath;
-
-        FileData data =
-            fileDataMap.computeIfAbsent(
-                key,
-                k -> new FileData(relativePath, new HashMap<>(), sourceFile.content(), project));
-
-        // Merge with any existing counts
-        Map<Integer, Long> currentCounts = new HashMap<>(data.getCounts());
-        counts.forEach((line, val) -> currentCounts.merge(line, val, Long::sum));
-        data.setCounts(currentCounts);
-      }
-    }
-
-    List<FileData> fileDataList = new ArrayList<>(fileDataMap.values());
-    fileDataList.sort(Comparator.comparing(ReportGenerator.FileData::getPath));
-    return fileDataList;
-  }
-
-  private static void renderReport(ReportPayload payload, ReportPaths paths) throws IOException {
-    String template = loadTemplate();
-    if (template == null) {
-      logger.severe("Could not load report template.");
-      return;
-    }
-
-    String jsonData = mapper.writeValueAsString(payload);
-
-    // Inject data and report file names
-    String finalHtml =
-        template
-            .replace("/*DATA_MARKER*/ []", jsonData)
-            .replace("/*GENERATED_AT*/ 0", Long.toString(payload.generatedAt))
-            .replace("/*JSON_FILE*/", paths.jsonFileName)
-            .replace("/*JSONP_FILE*/", paths.jsonpFileName);
-
-    Files.writeString(paths.htmlPath, finalHtml);
-    if (reportLocationLogged.compareAndSet(false, true)) {
-      logger.info("Report written to: " + toFileUri(paths.htmlPath));
-    }
-
-    copyResource(paths.outputDir, "/io/github/sfkamath/jvmhotpath/report-app.js", "report-app.js");
-    copyResource(paths.outputDir, "/io/github/sfkamath/jvmhotpath/favicon.png", "favicon.png");
-  }
-
-  private static SourceFile findSourceContent(
-      List<SourceRoot> roots, String className, String relativePath) {
-    if (roots.isEmpty()) {
-      return SourceFile.missing(relativePath, fallbackProject(roots, relativePath));
-    }
-
-    for (SourceRoot root : roots) {
-      try {
-        Optional<String> content =
-            root.isArchive()
-                ? findInArchive(root.path(), relativePath)
-                : findInDirectory(root.path(), relativePath);
-        if (content.isPresent()) {
-          return new SourceFile(content.orElseThrow(), root.project());
-        }
-      } catch (IOException ignored) {
-        // Skip broken roots and continue checking the remaining ones.
-      }
-    }
-
-    return SourceFile.missing(relativePath, fallbackProject(roots, relativePath));
-  }
-
-  private static List<SourceRoot> parseSourceRoots(String sourcePath) {
-    if (sourcePath == null || sourcePath.trim().isEmpty()) {
-      return List.of();
-    }
-
-    Map<Path, SourceRoot> deduplicated = new LinkedHashMap<>();
-    for (String s : sourcePath.split(File.pathSeparator)) {
-      String trimmed = s.trim();
-      if (trimmed.isEmpty()) {
-        continue;
-      }
-
-      Path path = Path.of(trimmed).toAbsolutePath().normalize();
-      if (!Files.exists(path)) {
-        continue;
-      }
-
-      if (Files.isDirectory(path)) {
-        deduplicated.putIfAbsent(
-            path, new SourceRoot(path, deriveProjectName(path), SourceRootType.DIRECTORY));
-        continue;
-      }
-
-      if (isArchivePath(path)) {
-        deduplicated.putIfAbsent(
-            path, new SourceRoot(path, deriveProjectName(path), SourceRootType.ARCHIVE));
-      }
-    }
-    return new ArrayList<>(deduplicated.values());
-  }
-
-  private static void collectDirectorySources(SourceRoot root, Map<String, FileData> fileDataMap)
-      throws IOException {
-    try (Stream<Path> walker = Files.walk(root.path())) {
-      walker
-          .filter(Files::isRegularFile)
-          .filter(p -> p.toString().endsWith(".java"))
-          .forEach(
-              p -> {
-                String relativePath = root.path().relativize(p).toString().replace('\\', '/');
-                String content = "";
-                try {
-                  content = Files.readString(p);
-                } catch (IOException ignored) {
-                }
-                addSourceFile(fileDataMap, root, relativePath, content);
-              });
-    }
-  }
-
-  private static void collectArchiveSources(SourceRoot root, Map<String, FileData> fileDataMap)
-      throws IOException {
-    try (ZipFile zip = new ZipFile(root.path().toFile())) {
-      Enumeration<? extends ZipEntry> entries = zip.entries();
-      while (entries.hasMoreElements()) {
-        ZipEntry entry = entries.nextElement();
-        if (entry.isDirectory()) {
-          continue;
-        }
-        String relativePath = normalizeArchiveEntryPath(entry.getName());
-        if (!relativePath.endsWith(".java")) {
-          continue;
-        }
-        addSourceFile(fileDataMap, root, relativePath, readArchiveEntry(zip, entry));
-      }
-    }
-  }
-
-  private static void addSourceFile(
-      Map<String, FileData> fileDataMap, SourceRoot root, String relativePath, String content) {
-    String checksum = calculateChecksum(content);
-    fileDataMap.put(
-        root.project() + "::" + relativePath,
-        new FileData(relativePath, new HashMap<>(), content, root.project(), checksum));
-  }
-
-  private static String calculateChecksum(String content) {
-    if (content == null || content.isEmpty()) {
-      return "0";
-    }
-    CRC32 crc = new CRC32();
-    crc.update(content.getBytes(StandardCharsets.UTF_8));
-    return Long.toHexString(crc.getValue());
-  }
-
-  private static Optional<String> findInDirectory(Path root, String relativePath)
-      throws IOException {
-    Path candidate = root.resolve(relativePath);
-    if (Files.exists(candidate)) {
-      return Optional.of(Files.readString(candidate));
-    }
-
-    Path relPath = Path.of(relativePath);
-    try (Stream<Path> walker = Files.walk(root)) {
-      Optional<Path> found =
-          walker
-              .filter(Files::isRegularFile)
-              .filter(p -> p.endsWith(relPath))
-              .findFirst();
-      if (found.isPresent()) {
-        return Optional.of(Files.readString(found.orElseThrow()));
-      }
-    }
-
-    return Optional.empty();
-  }
-
-  private static Optional<String> findInArchive(Path archive, String relativePath)
-      throws IOException {
-    try (ZipFile zip = new ZipFile(archive.toFile())) {
-      ZipEntry exact = zip.getEntry(normalizeArchiveEntryPath(relativePath));
-      if (exact != null && !exact.isDirectory()) {
-        return Optional.of(readArchiveEntry(zip, exact));
-      }
-
-      Enumeration<? extends ZipEntry> entries = zip.entries();
-      while (entries.hasMoreElements()) {
-        ZipEntry entry = entries.nextElement();
-        if (entry.isDirectory()) {
-          continue;
-        }
-        String entryPath = normalizeArchiveEntryPath(entry.getName());
-        if (entryPath.endsWith(relativePath)) {
-          return Optional.of(readArchiveEntry(zip, entry));
-        }
-      }
-    }
-
-    return Optional.empty();
-  }
-
-  private static String readArchiveEntry(ZipFile zip, ZipEntry entry) throws IOException {
-    try (InputStream in = zip.getInputStream(entry)) {
-      return new String(in.readAllBytes(), StandardCharsets.UTF_8);
-    }
-  }
-
-  private static String normalizeArchiveEntryPath(String path) {
-    String normalized = path.replace('\\', '/');
-    while (normalized.startsWith("/")) {
-      normalized = normalized.substring(1);
-    }
-    return normalized;
-  }
-
-  private static boolean isArchivePath(Path path) {
-    if (!Files.isRegularFile(path)) {
-      return false;
-    }
-    Path fileName = path.getFileName();
-    String name = fileName == null ? "" : fileName.toString().toLowerCase(Locale.ROOT);
-    return name.endsWith(".jar") || name.endsWith(".zip");
-  }
-
-  private static String deriveProjectName(Path root) {
-    if (root == null) {
-      return "unknown";
-    }
-    if (Files.isRegularFile(root)) {
-      Path fileName = root.getFileName();
-      String name = fileName == null ? root.toString() : fileName.toString();
-      String lower = name.toLowerCase(Locale.ROOT);
-      if (lower.endsWith(".jar") || lower.endsWith(".zip")) {
-        name = name.substring(0, name.length() - 4);
-      }
-      if (name.endsWith("-sources")) {
-        name = name.substring(0, name.length() - "-sources".length());
-      }
-      if (!name.isBlank()) {
-        return name;
-      }
-    }
-    String normalized = root.toString().replace('\\', '/');
-    String[] segments = normalized.split("/");
-    for (int i = 0; i < segments.length; i++) {
-      if ("src".equals(segments[i]) && i > 0) {
-        return segments[i - 1];
-      }
-    }
-    for (int i = 0; i < segments.length; i++) {
-      if ("target".equals(segments[i]) && i > 0) {
-        return segments[i - 1];
-      }
-    }
-    for (int i = segments.length - 1; i >= 0; i--) {
-      if (!segments[i].isBlank()) {
-        return segments[i];
-      }
-    }
-    return "unknown";
-  }
-
-  private static String fallbackProject(List<SourceRoot> roots, String relativePath) {
-    if (!roots.isEmpty()) {
-      return roots.get(0).project();
-    }
-    return "unknown";
-  }
-
-  private static String loadTemplate() throws IOException {
-    try (InputStream is = ReportGenerator.class.getResourceAsStream("report-template.html")) {
-      if (is == null) {
-        return null;
-      }
-      return new String(is.readAllBytes(), StandardCharsets.UTF_8);
-    }
-  }
-
-  private static void copyResource(Path targetDir, String resourceName, String fileName)
-      throws IOException {
-    try (InputStream is = ReportGenerator.class.getResourceAsStream(resourceName)) {
-      if (is == null) {
-        logger.log(Level.SEVERE, "Missing resource: {0}", resourceName);
-        return;
-      }
-      Path dest = targetDir.resolve(fileName);
-      Files.createDirectories(targetDir);
-      Files.copy(is, dest, StandardCopyOption.REPLACE_EXISTING);
-    }
-  }
-
-  private static ReportPayload readPayload(String jsonPath) throws IOException {
-    String raw = Files.readString(Path.of(jsonPath));
-    var node = mapper.readTree(raw);
-    if (node.isArray()) {
-      List<FileData> files = mapper.convertValue(node, new TypeReference<List<FileData>>() {});
-      return new ReportPayload(System.currentTimeMillis(), files);
-    }
-    var filesNode = node.get("files");
-    List<FileData> files =
-        filesNode != null && filesNode.isArray()
-            ? mapper.convertValue(filesNode, new TypeReference<List<FileData>>() {})
-            : List.of();
-    long generatedAt = node.has("generatedAt") ? node.get("generatedAt").asLong() : 0L;
-    if (generatedAt <= 0L) {
-      generatedAt = System.currentTimeMillis();
-    }
-    return new ReportPayload(generatedAt, files);
-  }
-
-  private static ReportPaths resolveReportPaths(String outputPath) {
-    String safeOutput =
-        outputPath == null || outputPath.trim().isEmpty()
-            ? "target/site/jvm-hotpath/execution-report.html"
-            : outputPath;
-    Path htmlPath = Path.of(safeOutput);
-    Path dir = htmlPath.getParent();
-    Path fileNamePath = htmlPath.getFileName();
-    String fileName = fileNamePath == null ? "execution-report.html" : fileNamePath.toString();
-    String baseName =
-        fileName.endsWith(".html") ? fileName.substring(0, fileName.length() - 5) : fileName;
-    String jsonFileName = baseName + ".json";
-    String jsonpFileName = baseName + ".js";
-    Path outputDir = dir == null ? Path.of(".") : dir;
-    Path jsonPath = outputDir.resolve(jsonFileName);
-    Path jsonpPath = outputDir.resolve(jsonpFileName);
-    return new ReportPaths(htmlPath, outputDir, jsonPath, jsonpPath, jsonFileName, jsonpFileName);
-  }
-
-  private static String toFileUri(Path path) {
-    return path.toAbsolutePath().normalize().toUri().toString();
+    return ReportSourceCollector.collectData(sourcePath, verbose);
   }
 
   static void resetReportLocationLogForTests() {
-    reportLocationLogged.set(false);
+    ReportOutput.resetReportLocationLogForTests();
   }
 
-  private static final class SourceRoot {
-    private final Path path;
-    private final String project;
-    private final SourceRootType type;
-
-    private SourceRoot(Path path, String project, SourceRootType type) {
-      this.path = path;
-      this.project = project;
-      this.type = type;
-    }
-
-    private Path path() {
-      return path;
-    }
-
-    private String project() {
-      return project;
-    }
-
-    private boolean isArchive() {
-      return type == SourceRootType.ARCHIVE;
-    }
-  }
-
-  private enum SourceRootType {
-    DIRECTORY,
-    ARCHIVE
-  }
-
-  private static final class SourceFile {
-    private final String content;
-    private final String project;
-
-    private SourceFile(String content, String project) {
-      this.content = content;
-      this.project = project;
-    }
-
-    private static SourceFile missing(String relativePath, String project) {
-      return new SourceFile("// Source file not found: " + relativePath, project);
-    }
-
-    private String content() {
-      return content;
-    }
-
-    private String project() {
-      return project;
-    }
-  }
-
-  private static final class ReportPaths {
-    private final Path htmlPath;
-    private final Path outputDir;
-    private final Path jsonPath;
-    private final Path jsonpPath;
-    private final String jsonFileName;
-    private final String jsonpFileName;
-
-    private ReportPaths(
-        Path htmlPath,
-        Path outputDir,
-        Path jsonPath,
-        Path jsonpPath,
-        String jsonFileName,
-        String jsonpFileName) {
-      this.htmlPath = htmlPath;
-      this.outputDir = outputDir;
-      this.jsonPath = jsonPath;
-      this.jsonpPath = jsonpPath;
-      this.jsonFileName = jsonFileName;
-      this.jsonpFileName = jsonpFileName;
-    }
-  }
-
-  public static class FileData {
-    private String path;
-    private Map<Integer, Long> counts;
-    private String content;
-    private String project;
-    private String checksum;
-
-    public FileData() {}
-
-    public FileData(String path, Map<Integer, Long> counts, String content, String project) {
-      this(path, counts, content, project, null);
-    }
-
-    public FileData(
-        String path, Map<Integer, Long> counts, String content, String project, String checksum) {
-      this.path = path;
-      this.counts = counts == null ? new HashMap<>() : new HashMap<>(counts);
-      this.content = content;
-      this.project = project == null || project.isBlank() ? "unknown" : project;
-      this.checksum = checksum;
-    }
-
-    public String getPath() {
-      return path;
-    }
-
-    public void setPath(String path) {
-      this.path = path;
-    }
-
-    public Map<Integer, Long> getCounts() {
-      return counts == null ? Map.of() : Collections.unmodifiableMap(counts);
-    }
-
-    public void setCounts(Map<Integer, Long> counts) {
-      this.counts = counts == null ? new HashMap<>() : new HashMap<>(counts);
-    }
-
-    public String getContent() {
-      return content;
-    }
-
-    public void setContent(String content) {
-      this.content = content;
-    }
-
-    public String getProject() {
-      return project;
-    }
-
-    public void setProject(String project) {
-      this.project = project == null || project.isBlank() ? "unknown" : project;
-    }
-
-    public String getChecksum() {
-      return checksum;
-    }
-
-    public void setChecksum(String checksum) {
-      this.checksum = checksum;
-    }
-  }
-
-  public static final class ReportPayload {
-    public final long generatedAt;
-    public final List<FileData> files;
-
-    public ReportPayload(long generatedAt, List<FileData> files) {
-      this.generatedAt = generatedAt;
-      this.files = files;
+  /** Clears all per-path publication state so tests do not depend on execution order. */
+  static void resetForTests() {
+    synchronized (REPORT_LOCK) {
+      PUBLICATIONS.clear();
+      SETTINGS.set(Settings.defaults());
+      ReportSourceCollector.resetForTests();
+      ReportOutput.resetReportLocationLogForTests();
     }
   }
 

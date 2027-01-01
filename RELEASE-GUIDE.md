@@ -10,7 +10,7 @@
   - `fix:` → patch (0.2.5 → 0.2.6)
   - `feat:` → minor (0.2.4 → 0.3.0)
   - `BREAKING CHANGE` in body → major (0.2.4 → 1.0.0)
-  - Ensure the commit prefix matches the intended version bump (use `bump-version.sh` script if needed)
+  - Ensure the commit prefix matches the intended version bump (use `scripts/bump-version.sh` script if needed)
 
 ## Pre-Release Checklist (on the release branch)
 
@@ -27,11 +27,11 @@ Versions in docs and build files are set manually to match the upcoming release:
 
 ```bash
 cd agent/report-ui
-npm update
-npm outdated  # should return empty
+corepack pnpm update
+corepack pnpm outdated  # should return empty
 ```
 
-Commit the updated `package.json` and `package-lock.json`.
+Commit the updated `package.json` and `pnpm-lock.yaml`.
 
 ### 3. Verify builds
 
@@ -71,9 +71,12 @@ Before committing, review all diffs carefully:
 
 After merge, CI will:
 
-1. Build and test across Java 11, 17, 21, 23, 24
-2. Tag a new version and deploy to Maven Central
-3. Publish the Gradle plugin to the Gradle Plugin Portal using the same version
+1. Build and test across Java 11, 17, 21, 25 and 27
+2. Wait for approval, then tag a new version and deploy to Maven Central
+3. Wait for approval again, then publish the Gradle plugin to the Gradle Plugin Portal using the same version
+
+Both publish jobs run in the `release` environment on GitHub. Keep its required reviewer: without one,
+merging to `main` publishes straight away, and a version on Maven Central cannot be withdrawn.
 
 ## Post-Release
 
