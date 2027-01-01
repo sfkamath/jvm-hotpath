@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>io.github.sfkamath</groupId>
+        <artifactId>jvm-hotpath-parent</artifactId>
+        <version>${revision}</version>
+    </parent>
+    <artifactId>jvm-hotpath-test-matrix</artifactId>
+    <name>JVM Hotpath Test Matrix</name>
+
+    <properties>
+        <matrix.java.homes>${java.home}</matrix.java.homes>
+        <matrix.maven.home>${maven.home}</matrix.maven.home>
+        <matrix.quality>true</matrix.quality>
+        <matrix.gradle>true</matrix.gradle>
+        <matrix.verbose>true</matrix.verbose>
+    </properties>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.apache.maven.executor</groupId>
+            <artifactId>maven-executor</artifactId>
+            <version>1.0.0</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <systemPropertyVariables>
+                        <matrix.project>${project.basedir}/..</matrix.project>
+                        <matrix.java.homes>${matrix.java.homes}</matrix.java.homes>
+                        <matrix.maven.home>${matrix.maven.home}</matrix.maven.home>
+                        <matrix.repository.tail>${settings.localRepository}</matrix.repository.tail>
+                        <matrix.quality>${matrix.quality}</matrix.quality>
+                        <matrix.gradle>${matrix.gradle}</matrix.gradle>
+                        <matrix.verbose>${matrix.verbose}</matrix.verbose>
+                    </systemPropertyVariables>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

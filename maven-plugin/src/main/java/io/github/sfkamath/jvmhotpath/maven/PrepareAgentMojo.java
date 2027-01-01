@@ -1,12 +1,22 @@
 package io.github.sfkamath.jvmhotpath.maven;
 
+import io.github.sfkamath.jvmhotpath.HotpathOption;
+import io.github.sfkamath.jvmhotpath.ProjectGraph;
 import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 import org.apache.maven.artifact.Artifact;
 import org.apache.maven.execution.MavenSession;
+import org.apache.maven.model.Dependency;
 import org.apache.maven.plugin.AbstractMojo;
 import org.apache.maven.plugin.MojoExecutionException;
 import org.apache.maven.plugins.annotations.Component;
@@ -45,64 +55,82 @@ public class PrepareAgentMojo extends AbstractMojo {
   @Parameter(defaultValue = "${session}", readonly = true)
   private MavenSession session;
 
-  /**
-   * Comma-separated list of additional packages to instrument. These are appended to the default
-   * (project groupId).
-   */
+  /** See {@link HotpathOption#PACKAGES}. */
   @Parameter(property = "jvm-hotpath.packages")
   private String packages;
 
-  /** Comma-separated list of packages/classes to exclude. */
+  /** See {@link HotpathOption#EXCLUDE}. */
   @Parameter(property = "jvm-hotpath.exclude")
   private String exclude;
 
-  /** Interval in seconds to regenerate the report while running. Default is 0 (no auto-flush). */
+  /** See {@link HotpathOption#EXCLUSIONS}. */
+  @Parameter(property = "jvm-hotpath.exclusions")
+  private File exclusions;
+
+  /** See {@link HotpathOption#FLUSH_INTERVAL}. */
   @Parameter(property = "jvm-hotpath.flushInterval", defaultValue = "0")
   private int flushInterval;
 
-  /** Path to the generated HTML report. */
+  /** See {@link HotpathOption#OUTPUT}. */
   @Parameter(
       property = "jvm-hotpath.output",
       defaultValue = "${project.build.directory}/site/jvm-hotpath/execution-report.html")
   private File output;
 
-  /** Additional source paths. These are appended to the project's compile source roots. */
+  /** See {@link HotpathOption#SOURCEPATH}. */
   @Parameter(property = "jvm-hotpath.sourcepath")
   private String sourcepath;
 
+  /** See {@link HotpathOption#VERBOSE}. */
   @Parameter(property = "jvm-hotpath.verbose", defaultValue = "false")
   private boolean verbose;
 
-  /** Keep JVM alive (heartbeat). Default false for tests. */
+  /** See {@link HotpathOption#KEEP_ALIVE}. */
   @Parameter(property = "jvm-hotpath.keepAlive", defaultValue = "false")
   private boolean keepAlive;
 
-  /** Append to existing report instead of overwriting. */
+  /** See {@link HotpathOption#HTML}. */
+  @Parameter(property = "jvm-hotpath.html", defaultValue = "true")
+  private boolean html;
+
+  /** See {@link HotpathOption#PORT}. */
+  @Parameter(property = "jvm-hotpath.port", defaultValue = "-1")
+  private int port;
+
+  /** See {@link HotpathOption#APPEND}. */
   @Parameter(property = "jvm-hotpath.append", defaultValue = "false")
   private boolean append;
 
-  /**
-   * Name of the property to set. Default is "argLine" (used by Surefire/Failsafe). When
-   * instrumentTests is false, the plugin will instead use "jvmHotpathAgentArg" unless overridden.
-   */
+  /** See {@link HotpathOption#DELTAS_ONLY}. */
+  @Parameter(property = "jvm-hotpath.deltasOnly", defaultValue = "false")
+  private boolean deltasOnly;
+
+  /** See {@link HotpathOption#PROPERTY_NAME}. */
   @Parameter(property = "jvm-hotpath.propertyName", defaultValue = "argLine")
   private String propertyName;
 
-  /**
-   * Optional main class hint for exec-maven-plugin users. If unset, the plugin attempts to infer
-   * `exec.mainClass` from common property names.
-   */
+  /** See {@link HotpathOption#MAIN_CLASS}. */
   @Parameter(property = "jvm-hotpath.mainClass")
   private String mainClass;
 
-  /** Attach the agent to test tasks (Surefire/Failsafe). Default false. */
-  @Parameter(property = "jvm-hotpath.instrumentTests", defaultValue = "false")
-  private boolean instrumentTests;
+  /** See {@link HotpathOption#INSTRUMENT_DURING_TESTS}. */
+  @Parameter(property = "jvm-hotpath.instrumentDuringTests", defaultValue = "false")
+  private boolean instrumentDuringTests;
 
+  /**
+   * Old name of {@code instrumentDuringTests}, still read with a warning.
+   *
+   * @deprecated use {@code instrumentDuringTests}
+   */
+  @Deprecated
+  @Parameter(property = "jvm-hotpath.instrumentTests")
+  private Boolean instrumentTests;
+
+  /** See {@link HotpathOption#SKIP}. */
   @Parameter(property = "jvm-hotpath.skip", defaultValue = "false")
   private boolean skip;
 
-  /** List of dependencies to include (resolve sources and optionally instrument packages). */
+  /** See {@link HotpathOption#INCLUDES}. */
   @Parameter private List<DependencyConfig> includes;
 
   public static class DependencyConfig {
@@ -123,6 +151,7 @@ public class PrepareAgentMojo extends AbstractMojo {
       getLog().info("JVM Hotpath is skipped.");
       return;
     }
+    applyDeprecatedNames();
 
     File agentJar = findAgentJar();
     if (agentJar == null) {
@@ -138,7 +167,7 @@ public class PrepareAgentMojo extends AbstractMojo {
     }
     // 2. Add configured packages
     if (packages != null && !packages.isEmpty()) {
-      for (String p : packages.split(",")) {
+      for (String p : packages.split(",", 0)) {
         packageList.add(p.trim());
       }
     }
@@ -160,7 +189,7 @@ public class PrepareAgentMojo extends AbstractMojo {
     }
     // 2. Add configured sourcepath
     if (sourcepath != null && !sourcepath.isEmpty()) {
-      for (String s : sourcepath.split(File.pathSeparator)) {
+      for (String s : sourcepath.split(Pattern.quote(File.pathSeparator), 0)) {
         sourcePathList.add(s.trim());
       }
     }
@@ -168,6 +197,8 @@ public class PrepareAgentMojo extends AbstractMojo {
     if (includes != null && !includes.isEmpty()) {
       resolveDependencySources(sourcePathList);
     }
+
+    Path projectGraphPath = writeProjectGraph();
 
     // --- Build Agent Argument String ---
     StringBuilder args = new StringBuilder();
@@ -182,6 +213,13 @@ public class PrepareAgentMojo extends AbstractMojo {
         args.append(",");
       }
       args.append("exclude=").append(exclude);
+    }
+
+    if (exclusions != null) {
+      if (args.length() > 0) {
+        args.append(",");
+      }
+      args.append("exclusions=").append(exclusions.getAbsolutePath());
     }
 
     if (flushInterval > 0) {
@@ -206,6 +244,13 @@ public class PrepareAgentMojo extends AbstractMojo {
       args.append("sourcepath=").append(finalSourcepath);
     }
 
+    if (projectGraphPath != null) {
+      if (args.length() > 0) {
+        args.append(",");
+      }
+      args.append("projectGraph=").append(projectGraphPath);
+    }
+
     if (verbose) {
       if (args.length() > 0) {
         args.append(",");
@@ -220,6 +265,20 @@ public class PrepareAgentMojo extends AbstractMojo {
       args.append("keepAlive=true");
     }
 
+    if (!html) {
+      if (args.length() > 0) {
+        args.append(",");
+      }
+      args.append("html=false");
+    }
+
+    if (port >= 0) {
+      if (args.length() > 0) {
+        args.append(",");
+      }
+      args.append("port=").append(port);
+    }
+
     if (append) {
       if (args.length() > 0) {
         args.append(",");
@@ -227,13 +286,24 @@ public class PrepareAgentMojo extends AbstractMojo {
       args.append("append=true");
     }
 
+    if (deltasOnly) {
+      if (args.length() > 0) {
+        args.append(",");
+      }
+      args.append("deltasOnly=true");
+    }
+
     String agentString = "-javaagent:" + agentJar.getAbsolutePath();
     if (args.length() > 0) {
       agentString += "=" + args.toString();
     }
+    String effectivePropertyName = resolvePropertyName();
+    if ("argLine".equals(effectivePropertyName)
+        && agentString.chars().anyMatch(Character::isWhitespace)) {
+      agentString = "\"" + agentString + "\"";
+    }
 
     // --- Set Property ---
-    String effectivePropertyName = resolvePropertyName();
     String existing = project.getProperties().getProperty(effectivePropertyName);
     if (existing != null && !existing.isEmpty()) {
       agentString = agentString + " " + existing;
@@ -252,11 +322,19 @@ public class PrepareAgentMojo extends AbstractMojo {
     getLog().debug("Set " + effectivePropertyName + " to: " + agentString);
   }
 
+  /** Folds the deprecated {@code instrumentTests} into {@code instrumentDuringTests}, warning. */
+  private void applyDeprecatedNames() {
+    if (instrumentTests != null) {
+      getLog().warn("jvm-hotpath: instrumentTests is deprecated; use instrumentDuringTests.");
+      instrumentDuringTests |= instrumentTests;
+    }
+  }
+
   private String resolvePropertyName() {
     if (propertyName == null || propertyName.trim().isEmpty()) {
       return "argLine";
     }
-    if (!instrumentTests && "argLine".equals(propertyName)) {
+    if (!instrumentDuringTests && "argLine".equals(propertyName)) {
       return "jvmHotpathAgentArg";
     }
     return propertyName;
@@ -427,6 +505,137 @@ public class PrepareAgentMojo extends AbstractMojo {
     }
   }
 
+  private Path writeProjectGraph() {
+    String rootId = coordinate(project.getGroupId(), project.getArtifactId(), project.getVersion());
+    Map<String, ProjectGraph.Node> nodes = new LinkedHashMap<>();
+    Map<String, String> aliases = new LinkedHashMap<>();
+    Map<String, String> groupArtifactIds = new LinkedHashMap<>();
+    Set<String> edgeKeys = new LinkedHashSet<>();
+    List<ProjectGraph.Edge> edges = new ArrayList<>();
+
+    addNode(nodes, rootId, project.getBasedir().getName(), project.getArtifactId(), "application");
+    addAlias(aliases, groupArtifactIds, project.getGroupId(), project.getArtifactId(), rootId);
+
+    for (Artifact artifact : project.getArtifacts()) {
+      String id =
+          coordinate(artifact.getGroupId(), artifact.getArtifactId(), artifact.getVersion());
+      addNode(nodes, id, projectLabel(artifact), artifact.getArtifactId(), "dependency");
+      addAlias(aliases, groupArtifactIds, artifact.getGroupId(), artifact.getArtifactId(), id);
+      addAlias(aliases, artifact.getDependencyConflictId(), id);
+      addAlias(aliases, artifact.toString(), id);
+      addAlias(
+          aliases,
+          artifact.getGroupId() + ":" + artifact.getArtifactId() + ":" + artifact.getVersion(),
+          id);
+    }
+
+    // Maven's resolved artifacts retain their dependency trails. Reconstruct each trail as edges
+    // rather than flattening the dependency set, which preserves the graph the build resolved.
+    for (Artifact artifact : project.getArtifacts()) {
+      String artifactId =
+          coordinate(artifact.getGroupId(), artifact.getArtifactId(), artifact.getVersion());
+      String previous = null;
+      List<String> dependencyTrail = artifact.getDependencyTrail();
+      if (dependencyTrail == null) continue;
+      for (String raw : dependencyTrail) {
+        String current = resolveAlias(raw, aliases, groupArtifactIds);
+        if (current == null) continue;
+        if (previous != null && !previous.equals(current)) {
+          addEdge(edges, edgeKeys, previous, current);
+        }
+        previous = current;
+      }
+      if (previous != null && !previous.equals(artifactId)) {
+        addEdge(edges, edgeKeys, previous, artifactId);
+      }
+    }
+
+    // Direct dependencies are authoritative even when Maven omits a trail entry for a conflict.
+    for (Dependency dependency : project.getDependencies()) {
+      String child =
+          groupArtifactIds.get(dependency.getGroupId() + ":" + dependency.getArtifactId());
+      if (child != null && !child.equals(rootId)) {
+        addEdge(edges, edgeKeys, rootId, child);
+      }
+    }
+
+    ProjectGraph graph = new ProjectGraph(rootId, new ArrayList<>(nodes.values()), edges);
+    try {
+      Path outputPath = output.toPath().toAbsolutePath().normalize();
+      Path parent = outputPath.getParent();
+      if (parent == null) parent = Path.of(".");
+      Path graphPath = parent.resolve("execution-project-graph.json");
+      Files.deleteIfExists(graphPath);
+      graph.write(graphPath);
+      return graphPath;
+    } catch (Exception e) {
+      getLog().warn("Could not write JVM Hotpath project graph: " + e.getMessage());
+      return null;
+    }
+  }
+
+  private static ProjectGraph.Node addNode(
+      Map<String, ProjectGraph.Node> nodes,
+      String id,
+      String projectName,
+      String name,
+      String role) {
+    return nodes.computeIfAbsent(id, key -> new ProjectGraph.Node(id, projectName, name, role));
+  }
+
+  private static void addAlias(
+      Map<String, String> aliases,
+      Map<String, String> groupArtifactIds,
+      String groupId,
+      String artifactId,
+      String id) {
+    if (groupId != null && artifactId != null) {
+      groupArtifactIds.putIfAbsent(groupId + ":" + artifactId, id);
+      addAlias(aliases, groupId + ":" + artifactId, id);
+    }
+  }
+
+  private static void addAlias(Map<String, String> aliases, String alias, String id) {
+    if (alias != null && !alias.isBlank()) aliases.putIfAbsent(alias, id);
+  }
+
+  private static String resolveAlias(
+      String raw, Map<String, String> aliases, Map<String, String> groupArtifactIds) {
+    if (raw == null) return null;
+    String exact = aliases.get(raw);
+    if (exact != null) return exact;
+    String[] parts = raw.split(":", 0);
+    if (parts.length >= 2) return groupArtifactIds.get(parts[0] + ":" + parts[1]);
+    return null;
+  }
+
+  private static void addEdge(
+      List<ProjectGraph.Edge> edges, Set<String> edgeKeys, String from, String to) {
+    String key = from + "\n" + to;
+    if (edgeKeys.add(key)) edges.add(new ProjectGraph.Edge(from, to));
+  }
+
+  private String projectLabel(Artifact artifact) {
+    if (session != null && session.getProjects() != null) {
+      for (MavenProject reactorProject : session.getProjects()) {
+        if (artifact.getGroupId().equals(reactorProject.getGroupId())
+            && artifact.getArtifactId().equals(reactorProject.getArtifactId())
+            && reactorProject.getBasedir() != null) {
+          return reactorProject.getBasedir().getName();
+        }
+      }
+    }
+    return artifact.getArtifactId();
+  }
+
+  private static String coordinate(String groupId, String artifactId, String version) {
+    return String.valueOf(groupId)
+        + ":"
+        + String.valueOf(artifactId)
+        + ":"
+        + String.valueOf(version);
+  }
+
   /**
    * Checks whether JMH is on the project's classpath and, if so, whether its bundled ASM version is
    * too old for the running JVM. JMH ships its own ASM copy; if it predates support for the current
@@ -478,7 +687,7 @@ public class PrepareAgentMojo extends AbstractMojo {
    * Java 15.
    */
   static int maxJavaSupportedByAsm(String asmVersion) {
-    String[] parts = asmVersion.split("\\.");
+    String[] parts = asmVersion.split("\\.", 0);
     if (parts.length < 2) {
       return -1;
     }

@@ -98,7 +98,7 @@ loophole to update live without any server.
 
 ## Recommendations for future refactors
 
-- When modularizing the UI (see `docs/TODO.md`) keep the JSONP polling logic inside a composable such as `useLivePolling`. Include both `lastGeneratedAt` (payload timestamp) and `lastPollAt` (wall clock) so the offline indicator only reports stale once both values are old.
+- When modularizing the UI, keep the JSONP polling logic inside a composable such as `useLivePolling`. Include both `lastGeneratedAt` (payload timestamp) and `lastPollAt` (wall clock) so the offline indicator only reports stale once both values are old.
 - Under `file://`, avoid adding cache-busting query strings because some browsers reject `foo.js?t=123` when loading local files. Only append `?t=` for HTTP(S) fetches.
 - Continue to expose `window.loadExecutionData` so that the Vite bundle can hydrate the initial snapshot and respond to injected JSONP scripts. The HTML template should still create `<script src="report.js">` tags every 2 seconds, but the script tag can now load the compiled bundle’s helper method (e.g., the bundle can call `window.loadExecutionData(wrapperPayload)` internally).
 - Document any new helper layers in the README so future engineers know where to find the Vite source and how it maps back to the generated `report-app.js` used by the agent.

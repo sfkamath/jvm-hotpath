@@ -1,41 +1,62 @@
 package io.github.sfkamath.jvmhotpath;
 
+import io.github.sfkamath.jvmhotpath.server.HotpathServer;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
-import java.security.ProtectionDomain;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.jar.JarFile;
 import java.util.logging.Level;
 import java.util.logging.Logger;
-import org.objectweb.asm.ClassReader;
-import org.objectweb.asm.ClassWriter;
 
 /** Java agent that instruments classes to count line executions. */
 public final class ExecutionCounterAgent {
 
-  private static final Logger logger = Logger.getLogger(ExecutionCounterAgent.class.getName());
+  private static final Logger LOGGER = Logger.getLogger(ExecutionCounterAgent.class.getName());
 
   private String[] includePackages = new String[0];
   private String[] excludePackages = new String[0];
-  private String outputFile = "target/site/jvm-hotpath/execution-report.html";
+  private String outputFile = HotpathOption.OUTPUT.defaultValue();
   private String sourcePath = "";
+
+  /**
+   * Classpath the inventory scan walks. Defaults to {@code java.class.path}, which is enough for a
+   * plain {@code java -cp} launch but not for a forked test worker whose real classpath is handed
+   * to a child classloader — there the launcher must pass {@code classpath=} explicitly or whole
+   * dependency modules silently get no denominator.
+   */
+  private String inventoryClassPath = "";
+
   private Set<String> availableSources = new HashSet<>();
-  private int flushInterval;
-  private boolean verbose;
-  private boolean keepAlive = true;
-  private boolean append;
+  private volatile int flushInterval =
+      Integer.parseInt(HotpathOption.FLUSH_INTERVAL.defaultValue());
+  private volatile boolean verbose = Boolean.parseBoolean(HotpathOption.VERBOSE.defaultValue());
+  private volatile boolean keepAlive =
+      Boolean.parseBoolean(HotpathOption.KEEP_ALIVE.defaultValue());
+  private volatile boolean append = Boolean.parseBoolean(HotpathOption.APPEND.defaultValue());
+  private volatile boolean html = Boolean.parseBoolean(HotpathOption.HTML.defaultValue());
+  private volatile int port = Integer.parseInt(HotpathOption.PORT.defaultValue());
 
   public static void main(String[] args) {
     if (args.length == 0) {
-      logger.info(
-          "Usage: java -jar jvm-hotpath-agent.jar --data=<data.json> --output=<report.html>");
+      LOGGER.info(
+          "Usage: java -jar jvm-hotpath-agent.jar --data=<data.json> --output=<report.html>\n"
+              + "   or: java -jar jvm-hotpath-agent.jar --from-runs=<report.html>");
       return;
+    }
+
+    for (String arg : args) {
+      if (arg.startsWith("--from-runs=")) {
+        renderFromRuns(arg.substring("--from-runs=".length()));
+        return;
+      }
     }
 
     String dataPath = null;
@@ -50,93 +71,123 @@ public final class ExecutionCounterAgent {
     }
 
     if (dataPath == null) {
-      logger.severe("Error: --data argument is required.");
+      LOGGER.severe("Error: --data argument is required.");
       return;
     }
 
     try {
-      logger.info("Regenerating report...");
+      LOGGER.info("Regenerating report...");
       ReportGenerator.regenerateReport(dataPath, outputPath);
     } catch (Exception e) {
-      logger.log(Level.SEVERE, "Error regenerating report: " + e.getMessage(), e);
+      LOGGER.log(Level.SEVERE, "Error regenerating report: " + e.getMessage(), e);
+    }
+  }
+
+  private static void renderFromRuns(String reportPath) {
+    try {
+      LOGGER.info("Rendering report from saved runs...");
+      ReportGenerator.renderFromRuns(reportPath);
+    } catch (Exception e) {
+      LOGGER.log(Level.SEVERE, "Error rendering report from saved runs: " + e.getMessage(), e);
+      System.exit(1);
     }
   }
 
   public static void premain(String agentArgs, Instrumentation inst) {
+    if (AgentHelp.isRequested(agentArgs)) {
+      System.out.print(AgentHelp.text());
+      System.out.flush();
+      System.exit(0);
+    }
     new ExecutionCounterAgent().init(agentArgs, inst);
   }
 
   void init(String agentArgs, Instrumentation inst) {
-    logger.info("=== JVM Hotpath Agent Starting ===");
+    LOGGER.info("=== JVM Hotpath Agent Starting ===");
 
     try {
-      Path jarPath =
-          Path.of(
-              ExecutionCounterAgent.class
-                  .getProtectionDomain()
-                  .getCodeSource()
-                  .getLocation()
-                  .toURI());
+      Path jarPath = ClassPathEntries.location(ExecutionCounterAgent.class);
       if (Files.isRegularFile(jarPath)) {
         inst.appendToSystemClassLoaderSearch(new JarFile(jarPath.toFile()));
       }
     } catch (Exception e) {
-      logger.log(
+      LOGGER.log(
           Level.SEVERE, "Failed to append agent JAR to system class loader: " + e.getMessage(), e);
     }
 
     parseArguments(agentArgs);
     this.availableSources = SourcePathScanner.scan(sourcePath);
 
-    inst.addTransformer(new ExecutionCountTransformer());
+    /*
+     * Build the coverage denominator from the classfiles on the classpath before anything is
+     * instrumented. Without this, only classes the JVM happens to load have a denominator, and a
+     * dependency class that is never called drops out of the report entirely instead of showing
+     * as unused — which is the whole question a library-reach report is asked to answer.
+     */
+    long inventoryStart = System.currentTimeMillis();
+    int inventoried =
+        ClassFileInventoryScanner.scan(
+            getInventoryClassPath(),
+            availableSources,
+            getIncludePackages(),
+            getExcludePackages(),
+            verbose);
+    LOGGER.log(
+        Level.INFO,
+        "[INVENTORY] {0} classes inventoried in {1}ms",
+        new Object[] {inventoried, System.currentTimeMillis() - inventoryStart});
 
-    if (append) {
-      String jsonPath = outputFile;
-      if (jsonPath.endsWith(".html")) {
-        jsonPath = jsonPath.substring(0, jsonPath.length() - 5) + ".json";
-      } else if (jsonPath.isEmpty()) {
-        jsonPath = "target/site/jvm-hotpath/execution-report.json";
+    // Carried into the report so downstream tools inherit the package filter the build configured
+    // here. Append mode folds only runs with the same scope and inventory classpath.
+    ReportGenerator.setMeasurementSettings(
+        append, getIncludePackages(), getExcludePackages(), getInventoryClassPath());
+
+    inst.addTransformer(new ExecutionCountTransformer(this));
+
+    // Started first, because the page below carries the server's address.
+    HotpathServerHandle serverHandle = new HotpathServerHandle(port);
+
+    /*
+     * Publish an initial page before the application starts doing work. The periodic flush also
+     * writes the live JSON/JSONL streams, but a run that exits or fails before the first interval
+     * must still leave a browsable HTML report beside them.
+     */
+    try {
+      if (append) {
+        ReportGenerator.rehydrate(ReportPaths.resolve(outputFile).jsonPath);
       }
-      ReportGenerator.rehydrate(jsonPath, sourcePath);
+      ReportGenerator.generateHtmlReport(outputFile, sourcePath, verbose, true);
+    } catch (InvalidPathException e) {
+      LOGGER.log(Level.WARNING, "Could not create initial HTML report: " + e.getMessage());
+    } catch (Exception e) {
+      LOGGER.log(Level.WARNING, "Could not create initial HTML report: " + e.getMessage(), e);
     }
 
-    if (flushInterval > 0) {
-      Thread flushThread =
-          new Thread(
-              () -> {
-                while (true) {
-                  try {
-                    Thread.sleep(flushInterval * 1000L);
-                    if (verbose) {
-                      logger.info("[FLUSH] Generating report...");
-                    }
-                    ReportGenerator.generateHtmlReport(outputFile, sourcePath, verbose);
-                  } catch (InterruptedException e) {
-                    break;
-                  } catch (Throwable t) {
-                    if (verbose) {
-                      logger.log(Level.WARNING, "Error in flush thread", t);
-                    }
-                  }
-                }
-              },
-              "JvmHotpath-Flush-Thread");
-      flushThread.setDaemon(true);
-      flushThread.start();
+    FlushExecutor flushExecutor =
+        new FlushExecutor(flushInterval, verbose, outputFile, sourcePath, LOGGER);
+    ReportFinalizer reportFinalizer = new ReportFinalizer(outputFile, sourcePath, verbose);
+    boolean serverRunning = HotpathServer.getPort() >= 0;
+    if (keepAlive && !serverRunning) {
+      LOGGER.warning(
+          "keepAlive=true requires the live report server; set port=<n> (or port=0 for an"
+              + " ephemeral port). Ignoring keepAlive.");
     }
+    KeepAliveHandle keepAliveHandle = KeepAliveHandle.start(keepAlive && serverRunning);
 
     Runtime.getRuntime()
         .addShutdownHook(
             new Thread(
                 () -> {
-                  try {
-                    ReportGenerator.generateHtmlReport(outputFile, sourcePath, verbose);
-                  } catch (Exception e) {
-                    logger.log(Level.SEVERE, "Error generating report during shutdown", e);
+                  try (serverHandle;
+                      reportFinalizer;
+                      flushExecutor;
+                      keepAliveHandle) {
+                    // Resources close in reverse order: release the pin, flush, finalize, stop.
                   }
-                }));
+                },
+                "JvmHotpath-Shutdown"));
 
-    logger.info("=== JVM Hotpath Agent Ready ===\n");
+    LOGGER.info("=== JVM Hotpath Agent Ready ===\n");
   }
 
   void parseArguments(String agentArgs) {
@@ -144,7 +195,7 @@ public final class ExecutionCounterAgent {
       return;
     }
 
-    String[] rawArgs = agentArgs.split(",");
+    String[] rawArgs = agentArgs.split(",", 0);
     List<String> args = new ArrayList<>();
     StringBuilder current = null;
     for (String rawArg : rawArgs) {
@@ -177,49 +228,79 @@ public final class ExecutionCounterAgent {
       String key = parts[0].trim();
       String value = parts[1].trim();
 
-      switch (key) {
-        case "packages":
-          includePackages = value.split(",");
-          for (int i = 0; i < includePackages.length; i++) {
-            includePackages[i] = includePackages[i].trim().replace('.', '/');
-            // Allow matching prefix without trailing slash for broader matching
-          }
+      Optional<HotpathOption> option = HotpathOption.of(key);
+      if (option.isEmpty()) {
+        if (verbose) {
+          LOGGER.log(Level.FINE, "Unknown agent argument: {0}={1}", new Object[] {key, value});
+        }
+        continue;
+      }
+
+      switch (option.orElseThrow()) {
+        case PACKAGES:
+          includePackages = packagePrefixes(value);
           break;
-        case "exclude":
-          excludePackages = value.split(",");
-          for (int i = 0; i < excludePackages.length; i++) {
-            excludePackages[i] = excludePackages[i].trim().replace('.', '/');
-          }
+        case EXCLUDE:
+          excludePackages = packagePrefixes(value);
           break;
-        case "output":
+        case OUTPUT:
           outputFile = value;
           break;
-        case "sourcepath":
+        case SOURCEPATH:
           sourcePath = value;
           break;
-        case "flushInterval":
+        case CLASSPATH:
+          inventoryClassPath = value;
+          break;
+        case EXCLUSIONS:
+          InstrumentationFilter.setGeneratedMarkers(
+              InstrumentationExclusions.generatedMarkers(Path.of(value)));
+          break;
+        case PROJECT_GRAPH:
+          ReportGenerator.setProjectGraphPath(value);
+          break;
+        case FLUSH_INTERVAL:
           flushInterval = Integer.parseInt(value);
           break;
-        case "verbose":
+        case VERBOSE:
           verbose = Boolean.parseBoolean(value);
           break;
-        case "keepAlive":
+        case KEEP_ALIVE:
           keepAlive = Boolean.parseBoolean(value);
           break;
-        case "append":
+        case APPEND:
           append = Boolean.parseBoolean(value);
           break;
+        case DELTAS_ONLY:
+          ReportGenerator.setDeltasOnly(Boolean.parseBoolean(value));
+          break;
+        case HTML:
+          html = Boolean.parseBoolean(value);
+          ReportGenerator.setHtmlReport(html);
+          break;
+        case PORT:
+          port = Integer.parseInt(value);
+          break;
         default:
-          if (verbose) {
-            logger.log(Level.FINE, "Unknown agent argument: {0}={1}", new Object[]{key, value});
-          }
+          // A plugin-only option is the build plugin's to act on; the agent has nothing to do.
           break;
       }
     }
   }
 
+  private static String[] packagePrefixes(String value) {
+    return Arrays.stream(value.split(",", 0))
+        .map(packageName -> packageName.trim().replace('.', '/'))
+        .filter(packageName -> !packageName.isEmpty())
+        .toArray(String[]::new);
+  }
+
   ClassFileTransformer getTransformer() {
-    return new ExecutionCountTransformer();
+    return new ExecutionCountTransformer(this);
+  }
+
+  Set<String> getAvailableSources() {
+    return availableSources;
   }
 
   List<String> getIncludePackages() {
@@ -242,85 +323,17 @@ public final class ExecutionCounterAgent {
     return sourcePath;
   }
 
+  /** The classpath to inventory: the explicit {@code classpath=} argument, else the JVM's own. */
+  String getInventoryClassPath() {
+    return ClassPathEntries.withManifestEntries(
+        inventoryClassPath.isEmpty() ? System.getProperty("java.class.path") : inventoryClassPath);
+  }
+
   boolean isVerbose() {
     return verbose;
   }
 
-  private class ExecutionCountTransformer implements ClassFileTransformer {
-    @Override
-    public byte[] transform(
-        ClassLoader loader,
-        String className,
-        Class<?> classBeingRedefined,
-        ProtectionDomain protectionDomain,
-        byte[] classfileBuffer) {
-      if (className == null) {
-        return null;
-      }
-
-      // 1. Filesystem-as-Truth: Only instrument if we have the source code.
-      // Handle inner classes by checking for the top-level .java file.
-      String baseName =
-          className.contains("$") ? className.substring(0, className.indexOf('$')) : className;
-      if (!availableSources.isEmpty() && !availableSources.contains(baseName + ".java")) {
-        return null;
-      }
-
-      // 2. Don't instrument our own core classes
-      if (className.startsWith("io/github/sfkamath/jvmhotpath/Execution")
-          || className.startsWith("io/github/sfkamath/jvmhotpath/Report")
-          || className.startsWith("io/github/sfkamath/jvmhotpath/SourcePathScanner")) {
-        return null;
-      }
-
-      // 3. Infrastructure Safety: skip generated proxies and internal synthetic classes
-      if (className.contains("$Definition")
-          || className.contains("$Introspection")
-          || className.contains("$Intercepted")
-          || className.contains("$$EnhancerBySpringCGLIB")
-          || className.contains("$$FastClassBySpringCGLIB")) {
-        return null;
-      }
-
-      for (String exclude : excludePackages) {
-        if (className.startsWith(exclude)) {
-          logger.log(Level.FINEST, "[INSTRUMENT] Skipped (exclude): {0}", className);
-          return null;
-        }
-      }
-
-      if (includePackages.length > 0) {
-        boolean shouldInclude = false;
-        for (String include : includePackages) {
-          if (className.startsWith(include)) {
-            shouldInclude = true;
-            break;
-          }
-        }
-        if (!shouldInclude) {
-          logger.log(Level.FINEST, "[INSTRUMENT] Skipped (no match): {0}", className);
-          return null;
-        }
-      }
-
-      try {
-        if (verbose) {
-          logger.log(Level.INFO, "[INSTRUMENT] Attempting: {0}", className);
-        }
-        ClassReader cr = new ClassReader(classfileBuffer);
-        ClassWriter cw = new ClassWriter(cr, ClassWriter.COMPUTE_MAXS);
-        cr.accept(new ExecutionCountClassVisitor(cw, className), ClassReader.EXPAND_FRAMES);
-        byte[] result = cw.toByteArray();
-        if (verbose) {
-          logger.log(Level.INFO, "[INSTRUMENT] Success: {0}", className);
-        }
-        return result;
-      } catch (Throwable t) {
-        if (verbose) {
-          logger.log(Level.SEVERE, "[INSTRUMENT] Failed: " + className, t);
-        }
-        return null;
-      }
-    }
+  boolean isKeepAlive() {
+    return keepAlive;
   }
 }

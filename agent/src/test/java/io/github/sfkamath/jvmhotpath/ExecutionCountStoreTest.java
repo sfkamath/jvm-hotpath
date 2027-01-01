@@ -1,11 +1,16 @@
 package io.github.sfkamath.jvmhotpath;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -53,29 +58,37 @@ class ExecutionCountStoreTest {
   }
 
   @Test
-  void testThreadSafety() throws InterruptedException {
+  void testThreadSafety() throws Exception {
     int threads = 10;
     int incrementsPerThread = 1000;
     ExecutorService executor = Executors.newFixedThreadPool(threads);
     CountDownLatch latch = new CountDownLatch(threads);
+    List<Future<?>> tasks = new ArrayList<>();
 
-    for (int i = 0; i < threads; i++) {
-      executor.submit(
-          () -> {
-            try {
-              for (int j = 0; j < incrementsPerThread; j++) {
-                ExecutionCountStore.recordExecution("ThreadSafeTest", 1);
+    try {
+      for (int i = 0; i < threads; i++) {
+        tasks.add(
+            executor.submit(() -> {
+              try {
+                for (int j = 0; j < incrementsPerThread; j++) {
+                  ExecutionCountStore.recordExecution("ThreadSafeTest", 1);
+                }
+              } finally {
+                latch.countDown();
               }
-            } finally {
-              latch.countDown();
-            }
-          });
+            }));
+      }
+
+      assertTrue(latch.await(5, TimeUnit.SECONDS));
+      for (Future<?> task : tasks) {
+        task.get();
+      }
+    } finally {
+      executor.shutdownNow();
     }
 
-    assertTrue(latch.await(5, TimeUnit.SECONDS));
-    executor.shutdown();
-
-    assertEquals(threads * incrementsPerThread, ExecutionCountStore.getCount("ThreadSafeTest", 1));
+    assertEquals(
+        threads * (long) incrementsPerThread, ExecutionCountStore.getCount("ThreadSafeTest", 1));
   }
 
   @Test

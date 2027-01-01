@@ -3,26 +3,32 @@ import java.util.Properties
 plugins {
     `java-gradle-plugin`
     `maven-publish`
-    id("com.gradle.plugin-publish") version "1.3.1"
+    id("com.gradle.plugin-publish") version "2.1.1"
 }
 
 val rootProps = Properties()
 rootProps.load(file("../gradle.properties").inputStream())
 
 group = "io.github.sfkamath"
-val pluginVersion = (findProperty("pluginVersion") as? String)
-    ?: (rootProps["pluginVersion"] as? String)
+val pluginVersion = (  findProperty("pluginVersion") as?String)
+    ?: (  rootProps["pluginVersion"] as?String)
     ?: error("pluginVersion not set in gradle.properties or project properties")
 version = pluginVersion
 
 repositories {
+    val useMavenLocalAgent = providers.environmentVariable("JVM_HOTPATH_USE_MAVEN_LOCAL_AGENT").isPresent
+    if (useMavenLocalAgent) {
+        mavenLocal {
+            content { includeGroup("io.github.sfkamath") }
+        }
+    }
     mavenCentral()
-    mavenLocal()
+    if (!useMavenLocalAgent) mavenLocal()
 }
 
 dependencies {
     implementation("io.github.sfkamath:jvm-hotpath-agent:${version}")
-    testImplementation("org.junit.jupiter:junit-jupiter:5.14.3")
+    testImplementation("org.junit.jupiter:junit-jupiter:${rootProps["junit-jupiter"]}")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
@@ -50,7 +56,7 @@ java {
     targetCompatibility = JavaVersion.VERSION_11
 }
 
-val generatePluginProperties by tasks.registering {
+val generatePluginProperties = tasks.register("generatePluginProperties") {
     val outputDir = layout.buildDirectory.dir("generated/resources/plugin-properties")
     val pluginVersionValue = project.version.toString()
     inputs.property("version", pluginVersionValue)

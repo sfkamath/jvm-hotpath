@@ -36,8 +36,8 @@
           { "context": "Build & Test (Java 11)" },
           { "context": "Build & Test (Java 17)" },
           { "context": "Build & Test (Java 21)" },
-          { "context": "Build & Test (Java 23)" },
-          { "context": "Build & Test (Java 24)" }
+          { "context": "Build & Test (Java 25)" },
+          { "context": "Build & Test (Java 27)" }
         ]
       }
     }

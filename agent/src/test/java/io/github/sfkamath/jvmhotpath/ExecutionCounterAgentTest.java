@@ -1,11 +1,17 @@
 package io.github.sfkamath.jvmhotpath;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.instrument.ClassDefinition;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -14,6 +20,16 @@ import java.util.jar.JarFile;
 import org.junit.jupiter.api.Test;
 
 class ExecutionCounterAgentTest {
+
+  @Test
+  void keepAliveDefaultsToFalseAndParses() {
+    ExecutionCounterAgent agent = new ExecutionCounterAgent();
+    assertFalse(agent.isKeepAlive());
+    agent.parseArguments("keepAlive=true");
+    assertTrue(agent.isKeepAlive());
+    agent.parseArguments("keepAlive=false");
+    assertFalse(agent.isKeepAlive());
+  }
 
   @Test
   void testArgumentParsing() {
@@ -39,6 +55,24 @@ class ExecutionCounterAgentTest {
   }
 
   @Test
+  void classpathArgumentOverridesTheJvmClasspath() {
+    ExecutionCounterAgent agent = new ExecutionCounterAgent();
+
+    agent.parseArguments("packages=com.example,classpath=/libs/a.jar:/libs/b.jar");
+
+    assertEquals("/libs/a.jar:/libs/b.jar", agent.getInventoryClassPath());
+  }
+
+  @Test
+  void inventoryClasspathFallsBackToTheJvmClasspathWhenNotGiven() {
+    ExecutionCounterAgent agent = new ExecutionCounterAgent();
+
+    agent.parseArguments("packages=com.example");
+
+    assertEquals(System.getProperty("java.class.path"), agent.getInventoryClassPath());
+  }
+
+  @Test
   void testMainMethod() throws Exception {
     Path dataFile = Files.createTempFile("data", ".json");
     Path reportFile = Files.createTempFile("report", ".html");
@@ -50,11 +84,11 @@ class ExecutionCounterAgentTest {
       ExecutionCounterAgent.main(new String[0]);
 
       // Should fail with missing data
-      ExecutionCounterAgent.main(new String[]{"--output=target/test.html"});
+      ExecutionCounterAgent.main(new String[] {"--output=target/test.html"});
 
       // Should succeed regenerating
       ExecutionCounterAgent.main(
-          new String[]{
+          new String[] {
             "--data=" + dataFile.toAbsolutePath(), "--output=" + reportFile.toAbsolutePath()
           });
 
@@ -101,27 +135,67 @@ class ExecutionCounterAgentTest {
   }
 
   @Test
+  void emptyPackagePrefixesAreIgnored() {
+    ExecutionCounterAgent agent = new ExecutionCounterAgent();
+    agent.parseArguments("packages=,com.foo,,,exclude=,com.foo.private,");
+
+    List<String> includes = agent.getIncludePackages();
+    List<String> excludes = agent.getExcludePackages();
+    assertEquals(List.of("com/foo"), includes);
+    assertEquals(List.of("com/foo/private"), excludes);
+    assertTrue(InstrumentationFilter.inScope("com/foo/Service", Set.of(), includes, excludes));
+    assertFalse(
+        InstrumentationFilter.inScope("com/foo/private/Service", Set.of(), includes, excludes));
+    assertFalse(InstrumentationFilter.inScope("org/other/Service", Set.of(), includes, excludes));
+  }
+
+  @Test
+  void emptyPackageOptionsLeaveTheScopeUnrestricted() {
+    ExecutionCounterAgent agent = new ExecutionCounterAgent();
+    agent.parseArguments("packages=,exclude=");
+
+    List<String> includes = agent.getIncludePackages();
+    List<String> excludes = agent.getExcludePackages();
+    assertTrue(includes.isEmpty());
+    assertTrue(excludes.isEmpty());
+    assertTrue(InstrumentationFilter.inScope("org/other/Service", Set.of(), includes, excludes));
+  }
+
+  @Test
   void testTransformationExclusions() throws Exception {
     ExecutionCounterAgent agent = new ExecutionCounterAgent();
     agent.parseArguments("packages=com.app,exclude=com.app.ignored");
     ClassFileTransformer transformer = agent.getTransformer();
 
     // Should skip null classname
-    assertNull(transformer.transform(null, null, null, null, new byte[0]));
+    assertNull(
+        transformer.transform(ClassLoader.getSystemClassLoader(), null, null, null, new byte[0]));
 
     // Should skip JVM/internal classes
-    assertNull(transformer.transform(null, "java/lang/String", null, null, new byte[0]));
-    assertNull(transformer.transform(null, "jdk/internal/Foo", null, null, new byte[0]));
+    assertNull(
+        transformer.transform(
+            ClassLoader.getSystemClassLoader(), "java/lang/String", null, null, new byte[0]));
+    assertNull(
+        transformer.transform(
+            ClassLoader.getSystemClassLoader(), "jdk/internal/Foo", null, null, new byte[0]));
 
     // Should skip excluded package
-    assertNull(transformer.transform(null, "com/app/ignored/Secret", null, null, new byte[0]));
+    assertNull(
+        transformer.transform(
+            ClassLoader.getSystemClassLoader(), "com/app/ignored/Secret", null, null, new byte[0]));
 
     // Should skip if not in included packages
-    assertNull(transformer.transform(null, "org/other/App", null, null, new byte[0]));
+    assertNull(
+        transformer.transform(
+            ClassLoader.getSystemClassLoader(), "org/other/App", null, null, new byte[0]));
 
     // Should skip Micronaut/logging internals
-    assertNull(transformer.transform(null, "io/micronaut/Context", null, null, new byte[0]));
-    assertNull(transformer.transform(null, "org/slf4j/Logger", null, null, new byte[0]));
+    assertNull(
+        transformer.transform(
+            ClassLoader.getSystemClassLoader(), "io/micronaut/Context", null, null, new byte[0]));
+    assertNull(
+        transformer.transform(
+            ClassLoader.getSystemClassLoader(), "org/slf4j/Logger", null, null, new byte[0]));
   }
 
   @Test
@@ -132,36 +206,74 @@ class ExecutionCounterAgentTest {
     ClassFileTransformer transformer = agent.getTransformer();
 
     // 1. Should skip Micronaut definitions and intercepted classes
-    assertNull(transformer.transform(null, "com/app/$Service$Definition", null, null, new byte[0]));
     assertNull(
-        transformer.transform(null, "com/app/$Service$Intercepted", null, null, new byte[0]));
+        transformer.transform(
+            ClassLoader.getSystemClassLoader(),
+            "com/app/$Service$Definition",
+            null,
+            null,
+            new byte[0]));
     assertNull(
-        transformer.transform(null, "com/app/$Service$Introspection", null, null, new byte[0]));
+        transformer.transform(
+            ClassLoader.getSystemClassLoader(),
+            "com/app/$Service$Intercepted",
+            null,
+            null,
+            new byte[0]));
+    assertNull(
+        transformer.transform(
+            ClassLoader.getSystemClassLoader(),
+            "com/app/$Service$Introspection",
+            null,
+            null,
+            new byte[0]));
 
     // 2. Should skip Spring CGLIB proxies
     assertNull(
         transformer.transform(
-            null, "com/app/Service$$EnhancerBySpringCGLIB$$abc", null, null, new byte[0]));
+            ClassLoader.getSystemClassLoader(),
+            "com/app/Service$$EnhancerBySpringCGLIB$$abc",
+            null,
+            null,
+            new byte[0]));
     assertNull(
         transformer.transform(
-            null, "com/app/Service$$FastClassBySpringCGLIB$$abc", null, null, new byte[0]));
+            ClassLoader.getSystemClassLoader(),
+            "com/app/Service$$FastClassBySpringCGLIB$$abc",
+            null,
+            null,
+            new byte[0]));
 
     // 3. Should skip our own agent core classes
     assertNull(
         transformer.transform(
-            null, "io/github/sfkamath/jvmhotpath/ExecutionCountStore", null, null, new byte[0]));
+            ClassLoader.getSystemClassLoader(),
+            "io/github/sfkamath/jvmhotpath/ExecutionCountStore",
+            null,
+            null,
+            new byte[0]));
     assertNull(
         transformer.transform(
-            null, "io/github/sfkamath/jvmhotpath/ReportGenerator", null, null, new byte[0]));
+            ClassLoader.getSystemClassLoader(),
+            "io/github/sfkamath/jvmhotpath/ReportGenerator",
+            null,
+            null,
+            new byte[0]));
     assertNull(
         transformer.transform(
-            null, "io/github/sfkamath/jvmhotpath/SourcePathScanner", null, null, new byte[0]));
+            ClassLoader.getSystemClassLoader(),
+            "io/github/sfkamath/jvmhotpath/SourcePathScanner",
+            null,
+            null,
+            new byte[0]));
 
-    // 4. Should NOT skip normal app classes (if packages= is empty, it instruments everything not
-    // explicitly excluded)
-    // Using real class bytes would be better, but here we just check if it enters the try block
-    // (which fails on empty bytes)
-    // but the exclusion logic is BEFORE the try block.
+    /*
+     * 4. Should NOT skip normal app classes (if packages= is empty, it instruments everything not
+     * explicitly excluded)
+     * Using real class bytes would be better, but here we just check if it enters the try block
+     * (which fails on empty bytes)
+     * but the exclusion logic is BEFORE the try block.
+     */
   }
 
   @Test
@@ -171,7 +283,9 @@ class ExecutionCounterAgentTest {
     ClassFileTransformer transformer = agent.getTransformer();
 
     // Providing garbage bytes that ASM can't parse should trigger catch block
-    assertNull(transformer.transform(null, "com/app/Logic", null, null, new byte[]{1, 2, 3}));
+    assertNull(
+        transformer.transform(
+            ClassLoader.getSystemClassLoader(), "com/app/Logic", null, null, new byte[] {1, 2, 3}));
   }
 
   @Test
@@ -183,6 +297,22 @@ class ExecutionCounterAgentTest {
   }
 
   @Test
+  void invalidInitialReportPathDoesNotPreventAgentStartup() {
+    Instrumentation dummyInst = new DummyInstrumentation();
+
+    assertDoesNotThrow(() ->
+        new ExecutionCounterAgent()
+            .init("flushInterval=0,output=target/\u0000-invalid/report.html", dummyInst));
+  }
+
+  @Test
+  void invalidFinalReportPathIsPropagated() {
+    ReportFinalizer finalizer = new ReportFinalizer("target/\u0000-invalid/report.html", "", false);
+
+    assertThrows(InvalidPathException.class, finalizer::close);
+  }
+
+  @Test
   void testFlushThread() throws Exception {
     ExecutionCounterAgent agent = new ExecutionCounterAgent();
     // Set short interval and valid output
@@ -191,7 +321,10 @@ class ExecutionCounterAgentTest {
     Instrumentation dummyInst = new DummyInstrumentation();
     agent.init("flushInterval=1,output=target/flush-test.html", dummyInst);
 
-    // Give it a moment to run at least one iteration
+    // The initial snapshot must exist before the first periodic interval elapses.
+    assertTrue(Files.exists(Path.of("target/flush-test.html")));
+
+    // Give it a moment to run at least one periodic iteration as well.
     Thread.sleep(3000);
 
     // Check if output was created by the thread

@@ -10,7 +10,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=block" rel="stylesheet">
     
     <!-- Prism Theme -->
-    <link id="prism-css" href="" rel="stylesheet" />
+    <style id="prism-css"></style>
     
     <style>
         /* driver.js themed overrides */
@@ -88,6 +88,12 @@
             --selection-bg: rgb(var(--selection));
             --stripe-color: rgb(var(--stripe) / 0.03);
             --flash-color: rgb(var(--flash) / 0.3);
+            /* Indent guides are their own token: they must stay legible without being as loud as
+               a real border, and the two themes need very different values to manage that. */
+            --tree-guide: rgb(var(--border));
+            /* A line that was instrumented and never ran is deliberately OFF the heat ramp - the
+               ramp encodes execution frequency, and zero is not a low frequency. */
+            --never-run: 148 163 184;
             
             /* Fonts */
             --ui-font: 'Inter', system-ui, -apple-system, sans-serif;
@@ -95,18 +101,22 @@
         }
 
         body.light-mode {
-            --bg: 248 250 252;
-            --sidebar: 255 255 255;
-            --text: 51 65 85;
-            --border: 226 232 240;
-            --accent: 37 99 235;
-            --hover: 241 245 249;
-            --code-bg: 255 255 255;
-            --gutter-bg: 248 250 252;
-            --gutter-border: 226 232 240;
-            --gutter-text: 71 85 105; /* Darkened from #94a3b8 */
-            --selection: 226 232 240;
-            --stripe: 0 0 0;
+            /* Warm slate rather than white-on-white. The previous scheme put a white sidebar on a
+               near-white background, so panels had no edges and the indent guides had to be
+               switched off to stop them looking like artefacts. Every surface is now a step
+               darker than the one it sits on, which gives the guides something to sit against. */
+            --bg: 226 232 240;
+            --sidebar: 241 245 249;
+            --text: 30 41 59;
+            --border: 186 199 214;
+            --accent: 29 78 216;
+            --hover: 214 222 233;
+            --code-bg: 248 250 252;
+            --gutter-bg: 237 242 247;
+            --gutter-border: 186 199 214;
+            --gutter-text: 71 85 105;
+            --selection: 203 213 225;
+            --stripe: 15 23 42;
             --flash: 37 99 235;
 
             --bg-color: rgb(var(--bg));
@@ -120,8 +130,10 @@
             --gutter-border: rgb(var(--gutter-border));
             --gutter-text: rgb(var(--gutter-text));
             --selection-bg: rgb(var(--selection));
-            --stripe-color: rgb(var(--stripe) / 0.03);
+            --stripe-color: rgb(var(--stripe) / 0.045);
             --flash-color: rgb(var(--flash) / 0.2);
+            --tree-guide: rgb(148 163 184 / 0.7);
+            --never-run: 100 116 139;
         }
 
         * { box-sizing: border-box; }
@@ -135,7 +147,33 @@
             overflow: hidden; 
         }
         
-        #app { display: flex; width: 100%; height: 100%; position: relative; }
+        /* Column, so the status bar spans both panes; .workspace keeps the old row layout. */
+        #app { display: flex; flex-direction: column; width: 100%; height: 100%; position: relative; }
+        .workspace { display: flex; flex: 1; width: 100%; min-height: 0; position: relative; }
+
+        /* One line of provenance and totals. Kept to 26px and muted: it is a thing you consult,
+           not a thing you read, and it is taking space from the pane where code is read. */
+        .status-bar {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            height: 26px;
+            flex-shrink: 0;
+            padding: 0 12px;
+            background: var(--sidebar-bg);
+            border-top: 1px solid var(--border-color);
+            font-size: 11px;
+            color: #8b9bb2;
+            white-space: nowrap;
+            overflow: hidden;
+        }
+        .status-zone { display: flex; align-items: center; gap: 6px; min-width: 0; }
+        .status-zone--left { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+        .status-zone--center { flex: 0 0 auto; }
+        .status-zone--center strong { color: var(--text-color); font-weight: 600; }
+        .status-zone--right { flex: 1; justify-content: flex-end; overflow: hidden; }
+        .status-zone--right strong { color: var(--text-color); }
+        .status-sep { opacity: 0.45; }
         
         /* Layout Grid */
         .sidebar { 
@@ -158,7 +196,10 @@
             align-items: center; 
             flex-shrink: 0;
         }
-        .file-tree { flex: 1; overflow: auto; padding: 4px; }
+        /* No top padding: the sticky column header sticks to the top of the content box, so any
+           padding there becomes a band that rows scroll through above it. The header supplies its
+           own top spacing instead. */
+        .file-tree { flex: 1; overflow: auto; padding: 0 4px 4px; }
         
         .main-content { flex: 1; display: flex; flex-direction: column; overflow: hidden; background: var(--bg-color); min-width: 0; }
         .toolbar {
@@ -175,6 +216,13 @@
         }
 
         .toolbar-left { min-width: 0; display: flex; align-items: center; gap: 10px; font-weight: 500; overflow: hidden; }
+        .file-identity { display: flex; flex-direction: column; min-width: 0; line-height: 1.35; }
+        .file-path {
+            font-size: 11px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
         .toolbar-center { display: flex; align-items: center; gap: 12px; justify-content: center; }
         .toolbar-right { display: flex; align-items: center; gap: 12px; justify-content: flex-end; }
 
@@ -224,9 +272,23 @@
         }
         .theme-toggle:hover { background: var(--hover-color); }
         .toolbar-box { cursor: default; }
+        /* The legend box stacks two label rows around the bar, which does not fit the 28px the
+           other toolbar boxes share with the theme toggle. A modifier class keeps the taller box
+           to this one element: auto height plus 2px of breathing room above and below, with the
+           shared horizontal padding untouched. */
+        .toolbar-box--legend { height: auto; padding-top: 2px; padding-bottom: 2px; }
         
-        .heatmap-legend { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--gutter-text); }
-        .heatmap-bar { width: 80px; height: 8px; border-radius: 4px; background: linear-gradient(to right, hsla(120, 85%, 45%, 0.85), hsla(0, 85%, 45%, 0.85)); }
+        /* One ramp, one reading: line execution frequency, cold to hot. Coverage used to share
+           this ramp inverted and label the opposite ends; it is a quiet bar of its own now, so the
+           legend describes the count scale and nothing else. */
+        .heatmap-legend { display: flex; flex-direction: column; gap: 1px; font-size: 10px; color: var(--gutter-text); }
+        .heatmap-scale { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+        .heatmap-scale .scale-label { font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .heatmap-scale .scale-key { opacity: 0.75; }
+        /* Must track calculateHeatmapColor's per-theme lightness, or the legend stops describing
+           the numerals it claims to explain. */
+        .heatmap-bar { width: 80px; height: 8px; border-radius: 4px; background: linear-gradient(to right, hsl(120, 85%, 62%), hsl(0, 85%, 62%)); flex-shrink: 0; }
+        body.light-mode .heatmap-bar { background: linear-gradient(to right, hsl(120, 85%, 25%), hsl(0, 85%, 25%)); }
 
         /* Nice Toggle Switch */
         .switch {
@@ -269,13 +331,13 @@
         }
         
         .code-scroller {
-            flex: 1; 
-            overflow: auto; 
-            display: flex; 
-            position: relative; 
-            background: var(--code-bg); 
+            flex: 1;
+            overflow: auto;
+            display: block;
+            position: relative;
+            background: var(--code-bg);
             scroll-behavior: smooth;
-            padding-top: 10px;
+            container-type: inline-size;
         }
         
         .use-code-font {
@@ -285,81 +347,89 @@
             font-variant-ligatures: none;
         }
 
-        .gutter {
-            position: sticky; 
-            left: 0; 
-            z-index: 5; 
-            width: 100px; 
-            background: var(--gutter-bg); 
-            border-right: 1px solid var(--gutter-border); 
-            flex-shrink: 0; 
-            display: flex; 
-            flex-direction: column; 
-            user-select: none; 
+        /* The header and rows share the same intrinsic column widths. Each gutter sticks to
+           the scrollport's left edge while the code can scroll underneath it. */
+        .code-lines {
+            display: grid;
+            grid-template-columns: minmax(7ch, max-content) minmax(7ch, max-content) minmax(max-content, 1fr);
+            align-content: start;
+            width: max-content;
+            min-width: 100%;
             min-height: 100%;
             padding-bottom: 10px;
         }
-        
-        .line-row {
-            height: 20px; 
+
+        .code-line, .code-columns {
             display: grid;
-            grid-template-columns: 1fr minmax(40px, auto); 
-            gap: 4px;
-            padding-right: 6px;
-            padding-left: 6px;
+            grid-template-columns: subgrid;
+            grid-column: 1 / -1;
             align-items: center;
         }
-        
-        .line-row:nth-child(even) {
-            background-color: var(--stripe-color);
+
+        .code-line {
+            --line-overlay: transparent;
+            height: 20px;
         }
-        
+
+        .code-line.is-odd {
+            --line-overlay: var(--stripe-color);
+            background-color: var(--line-overlay);
+        }
+
+        .code-gutter {
+            position: sticky;
+            left: 0;
+            z-index: 5;
+            display: grid;
+            grid-template-columns: subgrid;
+            grid-column: span 2;
+            column-gap: 8px;
+            align-items: center;
+            padding: 0 6px;
+            height: 20px;
+            background: linear-gradient(var(--line-overlay), var(--line-overlay)) var(--gutter-bg, var(--bg-color));
+            border-right: 1px solid var(--gutter-border, var(--border-color));
+            user-select: none;
+        }
+
+        .code-text {
+            display: block;
+            padding-left: 10px;
+            white-space: pre;
+            background: transparent !important;
+        }
+
         .ln {
             color: var(--gutter-text); 
             font-size: 11px; 
             text-align: right; 
             opacity: 0.7;
+            white-space: nowrap;
         }
         
         .cnt {
             font-size: 10px; 
-            padding: 0 4px; 
-            border-radius: 3px; 
-            color: white; 
-            text-align: center; 
+            text-align: right; 
             font-weight: 600;
             height: 18px;
             line-height: 18px;
-            min-width: 24px;
+            white-space: nowrap;
         }
         
-        .cnt-placeholder { width: 24px; height: 18px; }
-        
-        .source-code {
-            flex: 1; 
-            min-width: 0; 
-            padding-left: 10px; 
-            padding-bottom: 10px;
-            background-image: linear-gradient(
-                to bottom,
-                transparent 50%,
-                var(--stripe-color) 50%
-            );
-            background-size: 100% 40px;
-            background-position: 0 0;
+        .cnt-placeholder { height: 18px; }
+
+        /* Instrumented, never executed. Zero is not a low frequency, so it is not drawn as a point
+           on the frequency scale at all: it is a glyph. Lines with no marker are a third state -
+           never instrumented, a brace or a comment - which is not the same statement as "never
+           ran". Aligned with the counts column, which is right-aligned numerals here. */
+        .cnt-zero {
+            color: #c9873f;
+            font-size: 14px;
+            font-weight: 700;
+            line-height: 18px;
+            text-align: right;
         }
-        
-        .source-code pre {
-            margin: 0 !important; 
-            padding: 0 !important; 
-            background: transparent !important; 
-            text-shadow: none !important; 
-            overflow: visible !important;
-            border: none !important;
-            box-shadow: none !important;
-            background-image: none !important;
-        }
-        
+
         code[class*="language-"], pre[class*="language-"] {
             background: transparent !important;
             font-family: var(--code-font) !important; 
@@ -372,59 +442,59 @@
         /* Disable prism-coy's bent page shadow effect */
         pre[class*="language-"]:before, pre[class*="language-"]:after { display: none !important; }
 
-        .tree-item {
-            cursor: pointer; 
-            padding: 2px 8px; 
-            border-radius: 4px; 
-            display: flex; 
-            align-items: center; 
-            font-size: 12px; 
-            color: var(--text-color); 
-            user-select: none; 
-            white-space: nowrap; 
-            min-width: max-content;
-            height: 22px;
-            transition: background var(--flash-duration, 2400ms) ease;
-        }
-        .tree-item:hover { background: var(--hover-color); }
-        .tree-item.active { background: var(--accent-color); color: white; }
-        .tree-item.flash { background: var(--flash-color); }
-        
-        .tree-item .icon { 
-            margin-right: 6px; 
-            opacity: 1; 
-            display: flex; 
-            align-items: center; 
-            flex-shrink: 0;
-            width: 16px;
-            height: 16px;
-        }
-        
-        .tree-group { 
-            margin-left: 10px; 
-            border-left: 1px solid var(--border-color); 
-        }
-        body.light-mode .tree-group { border-left: none; }
-
-        .chevron {
-            width: 12px;
-            height: 12px;
-            display: inline-flex;
+        /* Column captions, aligned to the same widths as the cells above the tree. */
+        /* Lives inside .file-tree, not above it: sharing the scroll container is what makes the
+           captions line up with the cells. Outside it they missed the container's padding and the
+           scrollbar the tree reserves once it overflows, so they sat ~16px right of the numbers.
+           Sticky keeps them visible while the tree scrolls; the padding matches .tree-item. */
+        .tree-columns, .code-columns {
+            position: sticky;
+            top: 0;
+            z-index: 1;
             align-items: center;
-            justify-content: center;
-            margin-right: 2px;
-            cursor: pointer;
-            font-size: 8px;
+            height: 22px;
+            font-family: var(--ui-font);
+            font-size: 9px;
+            line-height: normal;
+            letter-spacing: 0.04em;
+            text-transform: uppercase;
             color: var(--gutter-text);
-            transition: transform 0.2s;
-            flex-shrink: 0;
+            background: var(--sidebar-bg);
+            border-bottom: 1px solid var(--border-color);
         }
-        .chevron:hover { color: var(--text-color); }
-        .chevron-spacer { width: 14px; flex-shrink: 0; }
+        .tree-columns { display: flex; padding: 0 8px; }
+        .code-columns { z-index: 6; text-align: right; }
+        .code-columns .code-gutter { height: 100%; background: inherit; }
+        .tree-columns .spacer { flex: 1; min-width: 0; }
+        .tree-columns .col-coverage { width: 34px; margin-left: 8px; text-align: right; }
+        .tree-columns .col-count { width: 52px; margin-left: 8px; text-align: right; }
+        .file-coverage { font-size: 10px; font-weight: 600; white-space: nowrap; }
 
-        .node-name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
-        .node-count { font-size: 10px; color: var(--gutter-text); margin-left: 6px; font-weight: normal; }
-        .active .node-count { color: rgba(255,255,255,0.8); }
+        .code-row { display: flex; flex: 1; min-height: 0; }
+
+        /* A deep link or a tree selection lands on a line; this says which. */
+        .code-line.is-target {
+            --line-overlay: rgb(var(--accent) / 0.22);
+            background-color: var(--line-overlay);
+        }
+        .howto-close { background: none; border: none; padding: 3px 6px; border-radius: 4px; color: var(--gutter-text); cursor: pointer; font-family: var(--ui-font); font-size: 11px; }
+        .howto-close:hover { color: var(--text-color); background: var(--hover-color); }
+
+        .howto-backdrop { position: absolute; inset: 0; z-index: 100; display: flex; justify-content: flex-end; padding: 54px 14px 14px; background: rgba(4,9,20,0.72); }
+        .howto-sheet { width: 500px; max-width: calc(100% - 28px); overflow: auto; padding: 22px 24px 26px; border: 1px solid var(--border-color); border-radius: 10px; background: var(--sidebar-bg); box-shadow: 0 18px 48px rgba(0,0,0,0.35); }
+        .howto-head { display: flex; align-items: center; gap: 12px; }
+        .howto-head h2 { flex: 1; margin: 0; font-size: 16px; }
+        .howto-tour { padding: 5px 11px; border: 1px solid var(--accent-color); border-radius: 6px; background: none; color: var(--accent-color); cursor: pointer; font-family: var(--ui-font); font-size: 11px; font-weight: 600; }
+        .howto-tour:hover { background: var(--accent-color); color: #fff; }
+        .howto-item { margin-top: 18px; padding-left: 13px; border-left: 2px solid var(--border-color); }
+        .howto-item h3 { margin: 0 0 4px; font-size: 12px; }
+        .howto-item p { margin: 0; color: var(--gutter-text); font-size: 11px; line-height: 1.55; }
+        .marks { display: grid; grid-template-columns: 78px 1fr; gap: 7px 10px; align-items: center; margin-top: 18px; }
+        .mark-chip { display: inline-flex; align-items: center; justify-content: center; min-height: 22px; border-radius: 4px; background: var(--bg-color); color: var(--text-color); font-family: var(--code-font); font-size: 10px; }
+        .mark-chip.zero { color: #c9873f; font-size: 14px; font-weight: 700; }
+        .mark-chip.unmeasured, .cnt-unmeasured { color: #9aabc2; }
+        .cnt-unmeasured { line-height: 18px; text-align: right; }
+        .mark-copy { color: var(--gutter-text); font-size: 10.5px; }
 
         ::-webkit-scrollbar { width: 12px; height: 12px; }
         ::-webkit-scrollbar-track { background: var(--bg-color); }
@@ -440,6 +510,7 @@
 </head>
 <body>
     <div id="app" :class="{ 'is-resizing': isResizing }">
+      <div class="workspace">
         <div class="sidebar" :style="{ width: sidebarWidth + 'px' }">
             <div class="sidebar-header">
                 <div style="display: flex; align-items: center; gap: 8px;">
@@ -449,7 +520,7 @@
                 <div style="display: flex; align-items: center; gap: 12px; font-size: 11px; font-weight: normal; color: var(--gutter-text);">
                     <div style="display: flex; align-items: center; gap: 6px;">
                         <span>All files</span>
-                        <label class="switch" title="Show all source files (including 0 hotpath)">
+                        <label class="switch" title="Show all source files (including 0 hotpath)" data-testid="all-files-toggle">
                             <input type="checkbox" :checked="showAll" @change="toggleShowAll">
                             <span class="slider"></span>
                         </label>
@@ -464,13 +535,18 @@
                 </div>
             </div>
             <div class="file-tree" ref="treeContainer" data-testid="file-tree">
+                <div class="tree-columns" data-testid="tree-columns">
+                    <span class="spacer"></span>
+                    <span class="col-coverage" title="Executed lines as a share of instrumented lines">Cov</span>
+                    <span class="col-count" title="Execution count">Hits</span>
+                </div>
                 <tree-node 
                     v-for="node in fileTree" 
                     :key="node.path"
                     :node="node" 
                     :selected-path="selectedFile?.path"
                     :show-aggregates="showAggregates"
-                    @select="selectFile">
+                    @select="selectFileFromTree">
                 </tree-node>
             </div>
         </div>
@@ -481,8 +557,20 @@
             <div class="toolbar">
                 <div class="toolbar-left">
                     <span class="icon">📄</span>
-                    <span v-if="selectedFile" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{ selectedFile.path }}</span>
-                    <span v-else>No file selected</span>
+                    <!-- Stacked: the path competes with the coverage figure for one line and loses,
+                         so a deep package truncates. Two rows give the path the full width. -->
+                    <div class="file-identity">
+                        <span v-if="selectedFile" class="file-path" :title="selectedFile.path">{{ selectedFile.path }}</span>
+                        <span v-else class="file-path">No file selected</span>
+                        <span
+                            v-if="selectedFile && showSelectedFileCoverage"
+                            class="file-coverage"
+                            :style="{ color: selectedFileCoverageColor }"
+                            :title="selectedFileCoverageTitle"
+                            data-testid="file-coverage">
+                            {{ formatCoverage(selectedFileCoveragePct, selectedFileExcluded) }}<template v-if="!selectedFileExcluded"> covered</template><template v-else> excluded</template>
+                        </span>
+                    </div>
                 </div>
                 
                 <div class="toolbar-center">
@@ -505,47 +593,83 @@
                 </div>
 
                 <div class="toolbar-right">
-                    <div class="toolbar-box" v-if="globalMax > 0">
-                        <div class="heatmap-legend">
-                            <span>1</span>
-                            <div class="heatmap-bar" :title="'Max: ' + formatBigCount(globalMax)"></div>
-                            <span>{{ formatCount(globalMax) }}</span>
+                    <div class="toolbar-box toolbar-box--legend" v-if="globalMax > 0">
+                        <div class="heatmap-legend" data-testid="heatmap-legend">
+                            <div class="heatmap-scale" title="Line execution count: green is cold, red is the hottest single line">
+                                <span class="scale-label">1</span>
+                                <span class="scale-key">hits</span>
+                                <span class="scale-label" data-testid="legend-max-hits">{{ formatCount(globalMax) }}</span>
+                            </div>
+                            <div class="heatmap-bar" :title="'Hottest line: ' + formatBigCount(globalMax)"></div>
                         </div>
                     </div>
 
-                    <div class="toolbar-box" v-if="totalExecutions > 0">
-                        <span style="font-size: 12px; color: var(--gutter-text);">
-                            {{ isDiffModeActive ? 'Session' : 'Total' }}: <strong>{{ formatBigCount(totalExecutions) }}</strong>
-                        </span>
-                    </div>
                     
+                    <div class="toolbar-box" style="gap: 6px; font-size: 11px; color: var(--gutter-text);">
+                        <span>Braces</span>
+                        <label class="switch" title="Show counts on closing-brace lines, where javac places a void method's implicit return" data-testid="brace-counts-toggle">
+                            <input type="checkbox" :checked="showBraceCounts" @change="toggleShowBraceCounts">
+                            <span class="slider"></span>
+                        </label>
+                    </div>
+
                     <button class="theme-toggle" @click="toggleTheme" title="Toggle Light/Dark Mode" data-testid="theme-toggle">
                         {{ isDarkMode ? '☀️' : '🌙' }}
                     </button>
 
-                    <button class="theme-toggle" @click="startTour" title="Quick Feature Tour" data-testid="tour-toggle">
-                        ❔ Help
+                    <button class="theme-toggle" @click="openHowToRead" title="Explain the report's measurement boundaries" data-testid="how-to-read-toggle">
+                        How to read this
                     </button>
                 </div>
             </div>
 
+            <div class="code-row">
+
             <div v-if="selectedFile" class="code-scroller">
-                <div class="gutter use-code-font" data-testid="gutter">
-                    <div v-for="(line, index) in selectedFile.lines" :key="index" class="line-row">
-                        <span class="ln">{{ index + 1 }}</span>
-                        <span v-if="getExecutionCount(index + 1) > 0" 
-                              class="cnt" 
-                              data-testid="gutter-count"
-                              :style="{ backgroundColor: getHeatmapColor(getExecutionCount(index + 1)) }"
-                              :title="getExecutionCount(index + 1) + ' executions'">
-                            {{ formatCount(getExecutionCount(index + 1)) }}
+                <!-- One element per source line, each carrying its own gutter, so nothing has to
+                     agree about row heights. -->
+                <div class="code-lines use-code-font">
+                    <div class="code-columns" data-testid="gutter-columns">
+                        <span class="code-gutter">
+                            <span title="Source line number">Line</span>
+                            <span title="Execution count for this line">Hits</span>
                         </span>
-                        <span v-else class="cnt-placeholder"></span>
                     </div>
-                </div>
-                
-                <div class="source-code use-code-font">
-                    <pre><code class="language-java" v-html="highlightedCode"></code></pre>
+                    <template v-for="(line, index) in selectedFile.lines" :key="index">
+                    <div class="code-line"
+                         :data-line="index + 1"
+                         :class="{
+                            'is-odd': index % 2 === 1,
+                            'is-target': index + 1 === targetLine
+                         }"
+                         data-testid="code-line">
+                        <span class="code-gutter">
+                            <span class="ln">{{ index + 1 }}</span>
+                            <span v-if="isCountHidden(index + 1)"
+                                  class="cnt-placeholder"
+                                  data-testid="gutter-brace-hidden"
+                                  title="Closing brace: repeats the method's normal exits. Show with Braces."></span>
+                            <span v-else-if="getExecutionCount(index + 1) > 0"
+                                  class="cnt"
+                                  data-testid="gutter-count"
+                                  :style="{ color: getHeatmapColor(getExecutionCount(index + 1)) }"
+                                  :title="getExecutionCount(index + 1) + ' executions'">
+                                {{ formatCount(getExecutionCount(index + 1)) }}
+                            </span>
+                            <span
+                                v-else-if="isNeverExecuted(index + 1)"
+                                class="cnt-zero"
+                                data-testid="gutter-never-run"
+                                :title="isDiffModeActive ? 'Not executed since the baseline was reset' : 'Instrumented but never executed'">·</span>
+                            <span v-else-if="isUnmeasured(index + 1)"
+                                  class="cnt-unmeasured"
+                                  data-testid="gutter-unmeasured"
+                                  :title="unmeasuredTitle">—</span>
+                            <span v-else class="cnt-placeholder"></span>
+                        </span>
+                        <code class="code-text language-java" v-html="highlightedLines[index]"></code>
+                    </div>
+                    </template>
                 </div>
             </div>
             
@@ -553,7 +677,83 @@
                 <div style="font-size: 48px;">📊</div>
                 <div>Select a source file to view execution metrics.</div>
             </div>
+
+            </div>
+
         </div>
+      </div>
+
+      <!-- Provenance left, the run's headline figure centre, the current lens right. The centre
+           figure is the one number the whole report exists to produce and had no home before. -->
+      <div class="status-bar" data-testid="status-bar">
+          <div class="status-zone status-zone--left">
+              <span data-testid="status-generated" :title="'Report data generated ' + generatedAtLabel">
+                  Generated {{ generatedAtLabel }}
+              </span>
+              <span class="status-sep">·</span>
+              <span data-testid="status-excluded" :title="'Package prefixes the profiled build excluded from instrumentation: ' + excludedLabel">
+                  Excluded: {{ excludedLabel }}
+              </span>
+          </div>
+
+          <div class="status-zone status-zone--center">
+              <template v-if="projectCoverage.pct !== undefined">
+                  <strong data-testid="status-coverage"
+                          :title="'Executed lines over instrumented lines across the whole run. Not affected by diff mode or the All files toggle.'">
+                      {{ formatCount(projectCoverage.executed) }} / {{ formatCount(projectCoverage.instrumented) }} lines
+                      · {{ formatCoverage(projectCoverage.pct) }}
+                  </strong>
+                  <span class="status-sep">·</span>
+                  <span data-testid="status-measured"
+                        :title="unmeasuredFiles + ' file(s) have no instrumented-line inventory or loaded without counters, so they are outside this percentage entirely - unknown, not unused.'">
+                      {{ projectCoverage.measuredFiles }} of {{ projectCoverage.totalFiles }} files measured
+                  </span>
+                  <template v-if="classLoads?.loaded">
+                      <span class="status-sep">·</span>
+                      <span data-testid="status-loads"
+                            title="Classes in scope that loaded, and how many of them got line counters. A class counts once per class loader and once per appended run.">
+                          {{ formatCount(classLoads.measured) }} of {{ formatCount(classLoads.loaded) }} loaded classes measured
+                      </span>
+                  </template>
+              </template>
+              <span v-else data-testid="status-coverage">No instrumented-line inventory in this report</span>
+          </div>
+
+          <div class="status-zone status-zone--right">
+              <span v-if="isDiffModeActive" data-testid="status-baseline" title="Counts shown are what has accumulated since this moment">
+                  Baseline {{ baselineLabel }}
+              </span>
+              <span v-if="isDiffModeActive" class="status-sep">·</span>
+              <span v-if="lastUpdateLabel" data-testid="status-live" :title="refreshCount + ' live update(s) received'">
+                  Updated {{ lastUpdateLabel }}<template v-if="refreshCount"> · {{ refreshCount }} refresh<template v-if="refreshCount !== 1">es</template></template>
+              </span>
+              <span v-if="lastUpdateLabel && totalExecutions > 0" class="status-sep">·</span>
+              <span v-if="totalExecutions > 0" data-testid="status-total">
+                  {{ isDiffModeActive ? 'Session' : 'Total' }} <strong>{{ formatBigCount(totalExecutions) }}</strong>
+              </span>
+          </div>
+      </div>
+
+      <div v-if="howToReadOpen" class="howto-backdrop" @click.self="closeHowToRead" data-testid="how-to-read-sheet">
+          <section class="howto-sheet" role="dialog" aria-modal="true" aria-labelledby="howto-title">
+              <div class="howto-head">
+                  <h2 id="howto-title">How to read this report</h2>
+                  <button class="howto-tour" @click="startHowToReadTour"
+                          title="Walk the live report: the tree, the gutter, live updates and diff mode"
+                          data-testid="how-to-read-tour">▷ Take the tour</button>
+                  <button class="howto-close" @click="closeHowToRead" title="Close" data-testid="how-to-read-close">✕</button>
+              </div>
+              <div class="howto-item">
+                  <h3>Never executed is not dead code</h3>
+                  <p>It says nothing about other callers, other tests, or production.</p>
+              </div>
+              <div class="marks" aria-label="Marks legend">
+                  <span class="mark-chip">1,380</span><span class="mark-copy">Line execution count</span>
+                  <span class="mark-chip zero">·</span><span class="mark-copy">Measured, ran zero times</span>
+                  <span class="mark-chip unmeasured">—</span><span class="mark-copy">Not measured or no counter</span>
+              </div>
+          </section>
+      </div>
     </div>
 
     <script>
@@ -561,6 +761,10 @@
         window.REPORT_GENERATED_AT = /*GENERATED_AT*/ 0;
         window.REPORT_JSON = "/*JSON_FILE*/";
         window.REPORT_JSONP = "/*JSONP_FILE*/";
+        // Origin of the agent's server, empty when the run started no server. The viewer
+        // reaches the live stream here rather than relatively, so a report opened from disk still
+        // talks to the JVM that wrote it.
+        window.REPORT_SERVER = "/*SERVER_ORIGIN*/";
     </script>
     <script src="report-app.js"></script>
 </body>

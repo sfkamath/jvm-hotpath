@@ -55,6 +55,10 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-plugin-plugin</artifactId>
+                <configuration>
+                    <!-- Keep the runtime floor independent of the Maven API used to compile. -->
+                    <requiredMavenVersion>3.9.16</requiredMavenVersion>
+                </configuration>
             </plugin>
             <plugin>
                 <groupId>org.sonatype.central</groupId>

@@ -117,8 +117,7 @@ One tells you it was executed. The other tells you it's a critical hotspot.
     - JSONP + polling for live updates while your app runs (including `file://`, no server required)
 
 4. **Modern Java Support**
-    - Tested in CI on Java 11, 17, 21, 23, and 24
-    - Java 25 currently blocked by ASM bytecode support
+    - Tested in CI on Java 11, 17, 21, 25, and 27
     - Works with common DI frameworks (Spring Boot, Micronaut, etc.)
     - Handles generated classes, proxies, lambdas
 
@@ -261,8 +260,7 @@ This project is our contribution to filling that gap.
 **Current State:** Fully functional, production-ready for analysis (not recommended for 24/7 production monitoring due to overhead)
 
 **Tested With:**
-- Java 11, 17, 21, 23, and 24 (CI matrix)
-- Java 25 currently blocked by ASM bytecode support
+- Java 11, 17, 21, 25, and 27 (CI matrix)
 - Spring Boot 3.x
 - Micronaut 4.x
 - Plain Java applications

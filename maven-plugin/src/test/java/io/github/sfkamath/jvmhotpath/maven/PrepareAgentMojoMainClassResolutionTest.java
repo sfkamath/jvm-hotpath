@@ -8,17 +8,24 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Properties;
 import java.util.stream.Stream;
+import org.apache.maven.artifact.Artifact;
+import org.apache.maven.artifact.DefaultArtifact;
+import org.apache.maven.artifact.handler.DefaultArtifactHandler;
 import org.apache.maven.execution.DefaultMavenExecutionRequest;
 import org.apache.maven.execution.DefaultMavenExecutionResult;
 import org.apache.maven.execution.MavenSession;
 import org.apache.maven.plugin.MojoExecutionException;
 import org.apache.maven.project.MavenProject;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 class PrepareAgentMojoMainClassResolutionTest {
@@ -118,6 +125,39 @@ class PrepareAgentMojoMainClassResolutionTest {
     invokePrivateMethod(mojo, "populateExecMainClass");
 
     assertDoesNotThrow(() -> invokePrivateMethod(mojo, "validateExecMainClassIfNeeded"));
+  }
+
+  /** Surefire splits argLine at spaces; the other property is passed on as one argument. */
+  @ParameterizedTest
+  @CsvSource({"true,argLine,\"", "false,jvmHotpathAgentArg,''"})
+  void shouldQuoteAnAgentPathWithSpacesOnlyInArgLine(
+      boolean instrumentDuringTests, String property, String quote, @TempDir Path directory)
+      throws Exception {
+    Path agentJar = Files.createFile(directory.resolve("my agent.jar"));
+    Artifact agent =
+        new DefaultArtifact(
+            "io.github.sfkamath",
+            "jvm-hotpath-agent",
+            "1",
+            "runtime",
+            "jar",
+            null,
+            new DefaultArtifactHandler("jar"));
+    agent.setFile(agentJar.toFile());
+    PrepareAgentMojo mojo = newMojo(List.of("test"), POM_MAIN_CLASS, props());
+    MavenProject project = new MavenProject();
+    project.setFile(directory.resolve("pom.xml").toFile());
+    project.getBuild().setDirectory(directory.resolve("target").toString());
+    setField(mojo, "project", project);
+    setField(mojo, "pluginArtifacts", List.of(agent));
+    setField(mojo, "propertyName", "argLine");
+    setField(mojo, "instrumentDuringTests", instrumentDuringTests);
+
+    mojo.execute();
+
+    String value = readProjectProperties(mojo).getProperty(property);
+    assertTrue(value.startsWith(quote + "-javaagent:" + agentJar), value);
+    assertTrue(value.endsWith(quote), value);
   }
 
   private static PrepareAgentMojo newMojo(
